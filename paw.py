@@ -1602,15 +1602,6 @@ class Paw:
                     self._stop_requested = False
                     continue
 
-                if user_input == '/continue':
-                    self._turn_active = True
-                    try:
-                        await self.process_input("[系统提示: 请继续你之前的回复，不要重复已经说过的内容]")
-                    finally:
-                        self._turn_active = False
-                    self._stop_requested = False
-                    continue
-                
                 if user_input.startswith('/'):
                     help_msg = UIPrompts.get_command_help()
                     self.ui.show_command_help(help_msg)

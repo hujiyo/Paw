@@ -586,26 +586,24 @@ class CliHarnessE2ETests(unittest.TestCase):
             "compact_summary", [chunk["type"] for chunk in record.chunks]
         )
 
-    def test_retry_continue_and_new_session(self):
+    def test_retry_and_new_session(self):
         turns = [
             {"content": "first answer"},
             {"content": "retry answer"},
-            {"content": "continued answer"},
         ]
         with FakeLLMServer(turns) as server:
             proc, out, err = self.run_cli(
                 server,
-                "first question\n/retry\n/continue\n/new\n/sessions\n/exit\n",
+                "first question\n/retry\n/new\n/sessions\n/exit\n",
             )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
             self.assertIn("first answer", out)
             self.assertIn("retry answer", out)
-            self.assertIn("continued answer", out)
             self.assertIn("[会话] 已开始新会话", out)
 
             chats = [r for r in server.requests if "tools" in r["body"]]
-            self.assertEqual(len(chats), 3, msg=[r["path"] for r in server.requests])
-            self.assertEqual(len(server.requests), 3)
+            self.assertEqual(len(chats), 2, msg=[r["path"] for r in server.requests])
+            self.assertEqual(len(server.requests), 2)
             first_msgs = chats[0]["body"]["messages"]
             self.assertEqual(first_msgs[-1]["role"], "user")
             self.assertEqual(first_msgs[-1]["content"], "first question")
@@ -615,10 +613,6 @@ class CliHarnessE2ETests(unittest.TestCase):
             self.assertEqual(retry_msgs[-1]["content"], "first question")
             self.assertNotIn("first answer", str(retry_msgs))
 
-            continue_msgs = chats[2]["body"]["messages"]
-            self.assertIn("retry answer", str(continue_msgs))
-            self.assertIn("请继续你之前的回复", str(continue_msgs[-1].get("content", "")))
-
         store = self.session_store()
         sessions = store.list_sessions()
         self.assertEqual(len(sessions), 1)
@@ -626,7 +620,6 @@ class CliHarnessE2ETests(unittest.TestCase):
         contents = [chunk["content"] for chunk in record.chunks]
         self.assertFalse(any("first answer" in text for text in contents))
         self.assertTrue(any("retry answer" in text for text in contents))
-        self.assertTrue(any("continued answer" in text for text in contents))
 
     def test_missing_key_env_fails_without_calling_gateway(self):
         with FakeLLMServer([{"content": "should not be called"}]) as server:
