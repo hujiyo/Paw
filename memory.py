@@ -11,8 +11,8 @@ Paw 记忆系统 - Memory System v3
 │   ├── 用户规则: ~/.paw/rules.yaml
 │   └── 项目规范: {project}/.paw/conventions.yaml
 │
-└── Conversations (RAG 检索)
-    └── ~/.paw/conversations/  # ChromaDB 向量数据库
+└── Conversations (RAG 检索，受回忆意图门控)
+    └── ~/.paw/conversations/  # LM Studio embeddings + SQLite，或旧 ChromaDB 本地模型
 """
 
 import os
@@ -23,12 +23,20 @@ import time
 import sqlite3
 import math
 import asyncio
+import inspect
+import logging
+import weakref
+from collections.abc import Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, List, Any, Optional
 from dataclasses import dataclass, field
 
 import aiohttp
+
+
+logger = logging.getLogger(__name__)
 
 
 # ============================================================
@@ -57,7 +65,7 @@ class ConversationChunk:
 
 
 # ============================================================
-# 对话存储（基于 ChromaDB）
+# 对话存储（SQLite 外部 embeddings / ChromaDB 本地模型）
 # ============================================================
 
 # 本地模型存储路径
@@ -113,6 +121,72 @@ def _cosine_similarity(a: List[float], b: List[float]) -> float:
     return dot / denom
 
 
+# ============================================================
+# 回忆意图判断（RAG 触发门控）
+# ============================================================
+
+# 回忆型问题的语义锚点。用户输入与该文本的 embedding 余弦相似度
+# 达到 recall.threshold 时，才检索历史对话。
+_RECALL_INTENT_TEXT = """这个问题需要调取我们曾经对话中的具体信息才能回答，即答案在当前对话上下文内是找不到的，可能是用户曾经和我的对话记录。它不是一个可以独立解答的新问题，而是在延续昨天/过去的讨论主题或引用早已交流过的内容。用户正在回忆、确认或复用历史对话中的某个细节、结论或概念。问题的前提是"我们之前提到过"或"根据先前的讨论"，答案存在于过往的交流记录中，而非实时查询或通用知识。"""
+
+_DEFAULT_RECALL_THRESHOLD = 0.36
+
+
+def _parse_recall_config(recall_config: Optional[dict]) -> tuple[bool, float]:
+    """校验并解析回忆门控配置。
+
+    Args:
+        recall_config: recall 配置段，如 {"enabled": True, "threshold": 0.36}；
+            也接受包含 "recall" 段的完整配置字典；None 表示使用默认值。
+
+    Returns:
+        (是否启用回忆门控, 意图相似度阈值)
+    """
+    if recall_config is None:
+        return True, _DEFAULT_RECALL_THRESHOLD
+    if not isinstance(recall_config, Mapping):
+        raise ValueError("recall_config 必须是字典或 None")
+
+    section: Any = recall_config
+    nested = recall_config.get("recall")
+    if nested is not None:
+        section = nested
+    elif "recall" in recall_config:
+        section = {}
+    if not isinstance(section, Mapping):
+        raise ValueError("recall 配置必须是字典")
+
+    enabled = section.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ValueError("recall.enabled 必须是布尔值")
+
+    raw_threshold = section.get("threshold", _DEFAULT_RECALL_THRESHOLD)
+    if isinstance(raw_threshold, bool) or not isinstance(raw_threshold, (int, float)):
+        raise ValueError("recall.threshold 必须是 0 到 1 之间的数字")
+    threshold = float(raw_threshold)
+    if not math.isfinite(threshold) or not 0.0 <= threshold <= 1.0:
+        raise ValueError("recall.threshold 必须在 0 到 1 之间")
+
+    return enabled, threshold
+
+
+def _normalize_embedding(value: Any, *, source: str) -> List[float]:
+    """把 embedding 返回值统一为有限、非零的 float 列表。"""
+    if hasattr(value, "tolist"):
+        value = value.tolist()
+    if not isinstance(value, (list, tuple)) or not value:
+        raise RuntimeError(f"{source} 返回的 embedding 为空或格式异常: {type(value).__name__}")
+    try:
+        vector = [float(x) for x in value]
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"{source} 返回的 embedding 包含非数值: {exc}") from exc
+    if not all(math.isfinite(x) for x in vector):
+        raise RuntimeError(f"{source} 返回的 embedding 包含非有限数值")
+    if not any(x != 0.0 for x in vector):
+        raise RuntimeError(f"{source} 返回的 embedding 是零向量")
+    return vector
+
+
 class SQLiteConversationStore:
     def __init__(self, storage_path: Path, embedding_client: LMStudioEmbeddingClient):
         self.storage_path = Path(storage_path)
@@ -121,8 +195,18 @@ class SQLiteConversationStore:
         self.embedding_client = embedding_client
         self._init_db()
 
+    @contextmanager
+    def _connect(self):
+        """事务结束后显式关闭连接，避免 Windows 下数据库文件被长期占用。"""
+        conn = sqlite3.connect(self.db_path)
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
     def _init_db(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS conversations (
@@ -161,7 +245,7 @@ class SQLiteConversationStore:
             **(metadata or {})
         }
 
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO conversations
@@ -190,7 +274,7 @@ class SQLiteConversationStore:
 
         query_embedding = await self.embedding_client.embed(f"用户: {query}")
 
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             if project:
                 rows = conn.execute(
@@ -225,13 +309,13 @@ class SQLiteConversationStore:
         return scored[: max(1, n_results)]
 
     def get_stats(self) -> Dict[str, Any]:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             row = conn.execute("SELECT COUNT(1) FROM conversations").fetchone()
             total = int(row[0]) if row else 0
         return {"total_conversations": total, "storage_path": str(self.db_path)}
 
     def list_all(self, project: Optional[str] = None, limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             if project:
                 rows = conn.execute(
@@ -271,7 +355,7 @@ class SQLiteConversationStore:
 
     def delete(self, doc_id: str) -> bool:
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with self._connect() as conn:
                 cur = conn.execute("DELETE FROM conversations WHERE id = ?", (doc_id,))
                 return cur.rowcount > 0
         except Exception:
@@ -281,7 +365,7 @@ class SQLiteConversationStore:
         if not doc_ids:
             return 0
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with self._connect() as conn:
                 cur = conn.executemany("DELETE FROM conversations WHERE id = ?", [(i,) for i in doc_ids])
                 return cur.rowcount or 0
         except Exception:
@@ -834,14 +918,25 @@ class MemoryManager:
                  embedding_model: str = "paraphrase-multilingual-MiniLM-L12-v2",
                  embeddings_url: Optional[str] = None,
                  embeddings_model: Optional[str] = None,
-                 embeddings_api_key: Optional[str] = None):
+                 embeddings_api_key: Optional[str] = None,
+                 recall_config: Optional[dict] = None):
         """
         初始化记忆管理器
         
         Args:
             project_path: 当前项目路径
             embedding_model: embedding 模型名称
+            embeddings_url: LM Studio Embeddings API 地址；提供时使用 SQLite 后端
+            embeddings_model: Embeddings API 模型名
+            embeddings_api_key: Embeddings API 密钥（可选）
+            recall_config: 回忆门控配置（recall 段，或包含 recall 段的完整配置）；
+                           None 时默认启用，阈值为 0.36
         """
+        # 回忆门控配置与锚点向量缓存（锚点在首次判断时懒计算）
+        self._recall_enabled, self._recall_threshold = _parse_recall_config(recall_config)
+        self._recall_intent_vector: Optional[List[float]] = None
+        self._recall_intent_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
         self.project_path = Path(project_path)
         
         # 存储路径
@@ -887,7 +982,100 @@ class MemoryManager:
         
         # 当前检索到的相关对话（临时，用于兼容）
         self.recalled_conversations: List[Dict] = []
-    
+
+    # ==================== 回忆意图门控 ====================
+
+    def _get_gate_embedder(self):
+        """返回 (embedding 可调用对象, 来源说明)。
+
+        兼容两种后端：
+        - SQLiteConversationStore: embedding_client.embed(text)（异步）
+        - ConversationStore: embedding_model.encode(text)（同步，返回带 tolist() 的结果）
+        """
+        store = self.conversation_store
+        client = getattr(store, "embedding_client", None)
+        embed = getattr(client, "embed", None) if client is not None else None
+        if callable(embed):
+            return embed, "embedding_client.embed"
+        model = getattr(store, "embedding_model", None)
+        encode = getattr(model, "encode", None) if model is not None else None
+        if callable(encode):
+            return encode, "embedding_model.encode"
+        raise RuntimeError("当前对话存储没有可用的 embedding 接口，无法判断回忆意图")
+
+    async def _embed_for_gate_async(self, text: str) -> List[float]:
+        embed_fn, source = self._get_gate_embedder()
+        try:
+            raw = embed_fn(text)
+            if inspect.isawaitable(raw):
+                raw = await raw
+            return _normalize_embedding(raw, source=source)
+        except Exception as exc:
+            raise RuntimeError(f"回忆门控计算 embedding 失败（{source}）: {exc}") from exc
+
+    def _embed_for_gate_sync(self, text: str) -> List[float]:
+        embed_fn, source = self._get_gate_embedder()
+        if inspect.iscoroutinefunction(embed_fn):
+            raise RuntimeError(f"回忆门控需要异步 embedding（{source}），请调用 recall_async")
+        try:
+            raw = embed_fn(text)
+        except Exception as exc:
+            raise RuntimeError(f"回忆门控计算 embedding 失败（{source}）: {exc}") from exc
+        if inspect.isawaitable(raw):
+            close = getattr(raw, "close", None)
+            if callable(close):
+                close()
+            raise RuntimeError(f"回忆门控需要异步 embedding（{source}），请调用 recall_async")
+        try:
+            return _normalize_embedding(raw, source=source)
+        except Exception as exc:
+            raise RuntimeError(f"回忆门控计算 embedding 失败（{source}）: {exc}") from exc
+
+    async def _get_recall_intent_vector_async(self) -> List[float]:
+        """懒计算并缓存回忆意图锚点向量；失败不写入缓存，下次调用会重试。"""
+        cached = self._recall_intent_vector
+        if cached is not None:
+            return cached
+
+        locks = getattr(self, "_recall_intent_locks", None)
+        if locks is None:
+            locks = weakref.WeakKeyDictionary()
+            self._recall_intent_locks = locks
+        loop = asyncio.get_running_loop()
+        lock = locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[loop] = lock
+
+        async with lock:
+            if self._recall_intent_vector is None:
+                self._recall_intent_vector = await self._embed_for_gate_async(_RECALL_INTENT_TEXT)
+            return self._recall_intent_vector
+
+    def _get_recall_intent_vector_sync(self) -> List[float]:
+        """懒计算并缓存回忆意图锚点向量；失败不写入缓存，下次调用会重试。"""
+        if self._recall_intent_vector is None:
+            self._recall_intent_vector = self._embed_for_gate_sync(_RECALL_INTENT_TEXT)
+        return self._recall_intent_vector
+
+    def _gate_decision(self, query_vector: List[float], anchor_vector: List[float]) -> tuple[bool, float]:
+        if len(query_vector) != len(anchor_vector):
+            raise RuntimeError(
+                f"回忆意图判断失败: embedding 维度不一致（用户输入 {len(query_vector)} 维，锚点 {len(anchor_vector)} 维）"
+            )
+        similarity = _cosine_similarity(query_vector, anchor_vector)
+        return similarity >= self._recall_threshold, similarity
+
+    def _should_recall_sync(self, query: str) -> tuple[bool, float]:
+        anchor = self._get_recall_intent_vector_sync()
+        query_vector = self._embed_for_gate_sync(query)
+        return self._gate_decision(query_vector, anchor)
+
+    async def _should_recall_async(self, query: str) -> tuple[bool, float]:
+        anchor = await self._get_recall_intent_vector_async()
+        query_vector = await self._embed_for_gate_async(query)
+        return self._gate_decision(query_vector, anchor)
+
     # ==================== 规则加载 ====================
     
     def _load_rules(self) -> Rules:
@@ -1046,16 +1234,37 @@ class MemoryManager:
             )
         return self.save_conversation(user_message, assistant_message, metadata)
     
-    # ==================== 记忆回忆（生命值递减法）====================
-    
+    # ==================== 记忆回忆（意图门控 + 生命值递减法）====================
+
+    def _awaken_recalled(self, results: List[Dict[str, Any]]) -> int:
+        """把检索结果写入生命值系统，返回新唤醒的记忆数量。"""
+        new_count = 0
+        for conv in results:
+            doc_id = conv.get('id', '')
+            similarity = conv.get('similarity', 0.5)
+            meta = conv.get('metadata', {})
+            timestamp = meta.get('timestamp', '')
+            user_msg = meta.get('user_message', '')[:200]
+            assistant_message = meta.get('assistant_message') or ''
+            assistant_msg = assistant_message[:300]
+            content = f"[{timestamp[:10]}] 用户问: {user_msg}\n我答: {assistant_msg}{'...' if len(assistant_message) > 300 else ''}"
+            if self.recall_manager.awaken(doc_id, content, similarity, timestamp):
+                new_count += 1
+        return new_count
+
     def recall(self, 
                query: str, 
                n_results: int = 3,
                min_score: float = 0.35,
                project_only: bool = True) -> int:
         """
-        回忆相关对话（RAG 检索 + 生命值管理）
-        
+        回忆相关对话（回忆意图门控 + RAG 检索 + 生命值管理）
+
+        只有用户输入与回忆意图锚点的余弦相似度达到 recall.threshold 时，
+        才调用 conversation_store.search() 检索历史。recall.enabled=false 或
+        输入为空时不调用 embedding / search，直接返回 0。
+        embedding 不可用、返回非法向量或维度不一致时抛出异常，不伪装成“无需回忆”。
+
         Args:
             query: 用户输入
             n_results: 返回数量
@@ -1063,72 +1272,89 @@ class MemoryManager:
             project_only: 是否只检索当前项目
             
         Returns:
-            新唤醒的记忆数量
+            新唤醒的记忆数量；被门控跳过时为 0
+
+        Raises:
+            RuntimeError: 后端需要异步调用，或回忆意图判断失败
         """
-        project = self.project_path.name if project_only else None
-        
-        # RAG 检索
+        if not self._recall_enabled:
+            logger.debug("[Memory] 回忆门控关闭（recall.enabled=false），跳过历史检索")
+            return 0
+        if not isinstance(query, str) or not query.strip():
+            logger.debug("[Memory] 用户输入为空，跳过回忆")
+            return 0
         if asyncio.iscoroutinefunction(getattr(self.conversation_store, "search", None)):
             raise RuntimeError("SQLiteConversationStore 需要异步检索，请调用 recall_async")
+
+        should_recall, intent_score = self._should_recall_sync(query)
+        if not should_recall:
+            logger.debug(
+                "[Memory] 回忆意图未达阈值，跳过检索: 相似度=%.3f < 阈值=%.3f",
+                intent_score, self._recall_threshold
+            )
+            return 0
+        logger.debug(
+            "[Memory] 回忆意图达到阈值，执行检索: 相似度=%.3f >= 阈值=%.3f",
+            intent_score, self._recall_threshold
+        )
+
+        project = self.project_path.name if project_only else None
         results = self.conversation_store.search(
             query=query,
             project=project,
             n_results=n_results,
             min_score=min_score
         )
-        
-        # 唤醒记忆（加入生命值系统）
-        new_count = 0
-        for conv in results:
-            doc_id = conv.get('id', '')
-            similarity = conv.get('similarity', 0.5)
-            
-            # 格式化回忆内容
-            meta = conv.get('metadata', {})
-            timestamp = meta.get('timestamp', '')
-            user_msg = meta.get('user_message', '')[:200]
-            assistant_msg = meta.get('assistant_message', '')[:300]
-            content = f"[{timestamp[:10]}] 用户问: {user_msg}\n我答: {assistant_msg}{'...' if len(meta.get('assistant_message', '')) > 300 else ''}"
-            
-            # 唤醒（传入时间戳用于排序）
-            if self.recall_manager.awaken(doc_id, content, similarity, timestamp):
-                new_count += 1
-        
-        return new_count
+        return self._awaken_recalled(results)
 
     async def recall_async(self,
                            query: str,
                            n_results: int = 3,
                            min_score: float = 0.35,
                            project_only: bool = True) -> int:
+        """异步版本：回忆意图门控 + RAG 检索 + 生命值管理。
+
+        门控语义与 recall() 相同；兼容异步 SQLite 后端和同步旧后端。
+        embedding 不可用、返回非法向量或维度不一致时抛出异常，不伪装成“无需回忆”。
+        """
+        if not self._recall_enabled:
+            logger.debug("[Memory] 回忆门控关闭（recall.enabled=false），跳过历史检索")
+            return 0
+        if not isinstance(query, str) or not query.strip():
+            logger.debug("[Memory] 用户输入为空，跳过回忆")
+            return 0
+
+        should_recall, intent_score = await self._should_recall_async(query)
+        if not should_recall:
+            logger.debug(
+                "[Memory] 回忆意图未达阈值，跳过检索: 相似度=%.3f < 阈值=%.3f",
+                intent_score, self._recall_threshold
+            )
+            return 0
+        logger.debug(
+            "[Memory] 回忆意图达到阈值，执行检索: 相似度=%.3f >= 阈值=%.3f",
+            intent_score, self._recall_threshold
+        )
+
         project = self.project_path.name if project_only else None
-        if asyncio.iscoroutinefunction(getattr(self.conversation_store, "search", None)):
-            results = await self.conversation_store.search(
+        search = getattr(self.conversation_store, "search", None)
+        if asyncio.iscoroutinefunction(search):
+            results = await search(
                 query=query,
                 project=project,
                 n_results=n_results,
                 min_score=min_score
             )
         else:
-            results = self.conversation_store.search(
+            results = search(
                 query=query,
                 project=project,
                 n_results=n_results,
                 min_score=min_score
             )
-
-        new_count = 0
-        for conv in results:
-            doc_id = conv.get('id', '')
-            similarity = conv.get('similarity', 0.5)
-            meta = conv.get('metadata', {})
-            timestamp = meta.get('timestamp', '')
-            user_msg = meta.get('user_message', '')[:200]
-            assistant_msg = meta.get('assistant_message', '')[:300]
-            content = f"[{timestamp[:10]}] 用户问: {user_msg}\n我答: {assistant_msg}{'...' if len(meta.get('assistant_message', '')) > 300 else ''}"
-            if self.recall_manager.awaken(doc_id, content, similarity, timestamp):
-                new_count += 1
-        return new_count
+            if inspect.isawaitable(results):
+                results = await results
+        return self._awaken_recalled(results)
     
     def tick_recall(self) -> List[str]:
         """每轮对话后调用，衰减记忆生命值
@@ -1167,7 +1393,12 @@ class MemoryManager:
                 "project_conventions_count": len(self.rules.project_conventions)
             },
             "conversations": self.conversation_store.get_stats(),
-            "recall": self.recall_manager.get_stats()
+            "recall": self.recall_manager.get_stats(),
+            "recall_gate": {
+                "enabled": self._recall_enabled,
+                "threshold": self._recall_threshold,
+                "anchor_cached": self._recall_intent_vector is not None
+            }
         }
     
     # ==================== 兼容旧接口 ====================
@@ -1175,5 +1406,3 @@ class MemoryManager:
     def get_memory_prompt(self) -> str:
         """兼容旧接口"""
         return self.get_rules_prompt()
-
-

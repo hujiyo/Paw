@@ -2,3 +2,5 @@ __pycache__/
 paw_env/
 .*/
 models/
+config.yaml
+AGENTS.md

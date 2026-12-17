@@ -5,7 +5,7 @@ import time
 import threading
 import re
 from pathlib import Path
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Callable, Union
 from queue import Queue, Empty
 import sys
 
@@ -15,8 +15,16 @@ class ThreadedTerminal:
     # 调试模式开关（设为 False 隐藏 DEBUG 输出）
     DEBUG = False
     
-    def __init__(self, sandbox_dir: Path, shell_config: dict = None):
-        self.sandbox_dir = sandbox_dir
+    def __init__(
+        self,
+        get_sandbox_dir: Union[Path, Callable[[], Path]],
+        shell_config: dict = None,
+    ):
+        if callable(get_sandbox_dir):
+            self._get_sandbox_dir = get_sandbox_dir
+        else:
+            fixed_dir = Path(get_sandbox_dir)
+            self._get_sandbox_dir = lambda: fixed_dir
         self.shell_config = shell_config or {}
         
         # 线程通信队列
@@ -26,14 +34,27 @@ class ThreadedTerminal:
         # 状态管理
         self.is_running = False
         self.worker_thread = None
+        self.process = None
         
-        # 输出缓冲（保留最近N行作为屏幕快照）
+        # 输出缓冲（按 UTF-8 字节数限制，以整行为单位截断）
         self.output_buffer = []
-        self.max_screen_lines = 50  # 屏幕最大行数
+        # 从配置读取缓冲区大小（KB），默认 24KB，范围 4-64KB
+        buffer_size_kb = self.shell_config.get('buffer_size', 24)
+        try:
+            buffer_size_kb = int(buffer_size_kb)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("terminal.buffer_size 必须是 4-64 之间的整数（单位 KB）") from exc
+        buffer_size_kb = max(4, min(64, buffer_size_kb))
+        self.max_buffer_size = buffer_size_kb * 1024
         self.lock = threading.Lock()
         
         # 控制信号
         self._stop_flag = False
+
+    @property
+    def sandbox_dir(self) -> Path:
+        """当前沙盒目录；每次读取都会调用 getter，终端启动时以它作为工作目录。"""
+        return Path(self._get_sandbox_dir())
     
     def _debug(self, msg: str):
         """调试输出（仅在 DEBUG=True 时显示）"""
@@ -191,7 +212,7 @@ class ThreadedTerminal:
     def get_screen_snapshot(self) -> str:
         """获取终端屏幕快照（不清空缓冲区）
         
-        返回最近 max_screen_lines 行的内容，模拟真实终端屏幕。
+        返回缓冲区内容，模拟真实终端屏幕。
         会自动去除 ANSI 颜色代码，避免影响上下文显示。
         """
         with self.lock:
@@ -199,6 +220,19 @@ class ThreadedTerminal:
                 return ""
             raw_output = ''.join(self.output_buffer)
             return self._remove_ansi_codes(raw_output)
+
+    def _trim_buffer_by_size(self):
+        """按字节长度限制缓冲区，以整行为单位截断
+
+        当缓冲区总字节数超过 max_buffer_size 时，从头部删除整行，
+        直到总字节数不超过限制。最新的单行即使本身超过限制也完整保留。
+        注意：此方法应在持有 self.lock 的情况下调用。
+        """
+        total_size = sum(len(line.encode('utf-8')) for line in self.output_buffer)
+
+        while total_size > self.max_buffer_size and len(self.output_buffer) > 1:
+            removed_line = self.output_buffer.pop(0)
+            total_size -= len(removed_line.encode('utf-8'))
     
     def _worker_loop(self):
         """工作线程：管理终端进程和命令执行"""
@@ -304,31 +338,48 @@ class ThreadedTerminal:
                 pass
     
     def _cleanup_processes(self):
-        """清理所有相关进程"""
-        # 终止主 shell 进程
-        if hasattr(self, 'process') and self.process:
-            try:
-                if self.process.stdin:
-                    self.process.stdin.write('exit\n')
-                    self.process.stdin.flush()
-                self.process.terminate()
-                self.process.wait(timeout=2)
-            except:
+        """终止 shell 进程并释放管道与进程引用。"""
+        process = self.process
+        if process is None:
+            return
+        try:
+            if process.stdin and not process.stdin.closed:
                 try:
-                    self.process.kill()
-                except:
+                    process.stdin.write('exit\n')
+                    process.stdin.flush()
+                except (OSError, ValueError):
                     pass
+            if process.poll() is None:
+                try:
+                    process.terminate()
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    try:
+                        process.kill()
+                        process.wait(timeout=2)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                except OSError:
+                    pass
+        finally:
+            for pipe in (process.stdin, process.stdout):
+                if pipe is not None and not pipe.closed:
+                    try:
+                        pipe.close()
+                    except (OSError, ValueError):
+                        pass
+            self.process = None
     
     def _read_output_loop(self):
         """输出读取线程
         
-        持续读取终端输出，保留最近 max_screen_lines 行作为屏幕快照
-        使用逐字符读取以确保不带换行符的提示符也能被及时读取
+        持续读取终端输出，按字节长度限制缓冲区，以整行为单位截断。
+        使用逐字符读取以确保不带换行符的提示符也能被及时读取。
         """
         try:
             current_line = []
             while not self._stop_flag and self.is_running:
-                if not hasattr(self, 'process') or not self.process.stdout:
+                if not self.process or not self.process.stdout:
                     break
                 
                 # 逐字符读取
@@ -358,9 +409,8 @@ class ThreadedTerminal:
                                     # 注意：这里为了避免频繁锁操作，可以优化，但为了实时性先这样
                                     current_line = []
                                 
-                                # 保持 buffer 大小
-                                if len(self.output_buffer) > self.max_screen_lines:
-                                    self.output_buffer = self.output_buffer[-self.max_screen_lines:]
+                                # 按字节长度限制缓冲区，以整行为单位截断
+                                self._trim_buffer_by_size()
                     else:
                         # 进程可能结束了
                         if self.process.poll() is not None:
@@ -402,12 +452,16 @@ class ThreadedTerminal:
             }
     
     def close(self):
-        """关闭终端"""
+        """关闭终端：停止工作线程、终止 shell 进程并释放线程与进程引用。可重复调用。"""
         self._stop_flag = True
-        
-        # 等待工作线程结束
-        if self.worker_thread and self.worker_thread.is_alive():
-            self.worker_thread.join(timeout=2)
-        
-        # 清理进程（在 _cleanup_processes 中完成）
+
+        worker = self.worker_thread
+        if worker and worker.is_alive():
+            worker.join(timeout=2)
+
+        self._cleanup_processes()
+        if worker and worker.is_alive():
+            worker.join(timeout=2)
+        self.is_running = False
+        self.worker_thread = None
         self._debug(" 终端已关闭")
