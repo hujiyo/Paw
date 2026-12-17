@@ -34,7 +34,7 @@ class LLMConfig:
     timeout: float = 60
     style: str = "auto"
     temperature: float = 0.7
-    max_tokens: int = 8192
+    max_tokens: int = 32768
     extra_body: Optional[Dict[str, Any]] = None
 
 

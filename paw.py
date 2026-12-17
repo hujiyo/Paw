@@ -125,7 +125,7 @@ class Paw:
         self.api_key = resolve_api_key(api_config, explicit_key=api_key)
         self.api_style = api_config.get('style') or "auto"
         self.api_temperature = float(api_config.get('temperature', 0.7))
-        self.api_max_tokens = int(api_config.get('max_tokens', 8192))
+        self.api_max_tokens = int(api_config.get('max_tokens', 32768))
         self.api_extra_body = api_config.get('extra_body') or {}
         self.show_reasoning = bool(api_config.get('show_reasoning', True))
         self.effort_settings = build_effort_settings(api_config.get('effort'))

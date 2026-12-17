@@ -48,7 +48,7 @@ class ChatRequest:
     tools: Optional[List[Dict[str, Any]]] = None
     tool_choice: Any = "auto"
     temperature: float = 0.7
-    max_tokens: int = 4096
+    max_tokens: int = 32768
     stream: bool = True
     timeout: float = DEFAULT_TIMEOUT
     # 已解析出的思考强度原始取值；由各协议适配器放进对应字段

@@ -37,7 +37,7 @@ class LLMClient:
         *,
         style: str = "auto",
         temperature: float = 0.7,
-        max_tokens: int = 4096,
+        max_tokens: int = 32768,
         extra_body: Optional[Dict[str, Any]] = None,
         timeout: float = DEFAULT_TIMEOUT,
     ):
@@ -57,7 +57,7 @@ class LLMClient:
         *,
         style: str = "auto",
         temperature: float = 0.7,
-        max_tokens: int = 4096,
+        max_tokens: int = 32768,
         extra_body: Optional[Dict[str, Any]] = None,
         timeout: float = DEFAULT_TIMEOUT,
     ) -> None:

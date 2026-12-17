@@ -640,7 +640,7 @@ class ProviderFacadeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(legacy_config.timeout, 60)
         self.assertEqual(legacy_config.style, "auto")
         self.assertEqual(legacy_config.temperature, 0.7)
-        self.assertEqual(legacy_config.max_tokens, 8192)
+        self.assertEqual(legacy_config.max_tokens, 32768)
         self.assertIsNone(legacy_config.extra_body)
 
         plain = LLMResponse(content="ok", tool_calls=[

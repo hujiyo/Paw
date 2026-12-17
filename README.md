@@ -26,7 +26,7 @@ api:
   model: null
   style: auto
   temperature: 0.7
-  max_tokens: 8192
+  max_tokens: 32768
   show_reasoning: true
   extra_body: {}
   effort:
