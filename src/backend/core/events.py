@@ -1,9 +1,8 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""后端 → 前端的事件定义。
+"""运行事件定义。
 
-事件名是前后端契约：任何一端改名都必须同时改另一端。集中在这里
-避免出现"后端发了、前端没人听"的幽灵事件。
+事件是内核与应用层、界面之间的契约：名称集中在这里，消费方按需订阅。
 """
 
 from dataclasses import dataclass
@@ -11,7 +10,7 @@ from typing import Any, Dict, Protocol
 
 
 class EventSink(Protocol):
-    """事件接收方。传输层（WebSocket）实现这个接口。
+    """事件接收方（例如终端渲染器）。
 
     emit 必须是同步且非阻塞的，保证调用顺序即发送顺序。
     """
@@ -32,34 +31,12 @@ REASONING_END = "reasoning_end"
 # --- 工具 ---
 TOOL_START = "tool_start"
 TOOL_RESULT = "tool_result"
-
-# --- 轮次 ---
-TURN_END = "turn_end"
+TODOS_UPDATED = "todos_updated"
 
 # --- 状态 ---
 STATUS_UPDATE = "status_update"
 SYSTEM_MESSAGE = "system_message"
 SHOW_ERROR = "show_error"
-
-# --- 会话 ---
-SESSION_LIST = "session_list"
-SESSION_LOAD = "session_load"
-SESSION_LOADED = "session_loaded"
-NEW_CHAT = "new_chat"
-
-# --- 记忆 ---
-SHOW_MEMORY = "show_memory"
-MEMORY_RESULT = "memory_result"
-
-# --- 其它视图 ---
-TERMINAL_OUTPUT = "terminal_output"
-TODOS_UPDATED = "todos_updated"
-MODE_CHANGED = "mode_changed"
-
-# --- 交互请求 ---
-SHOW_MODEL_SELECTION = "show_model_selection"
-REQUEST_INPUT = "request_input"
-MODELS_FETCHED = "models_fetched"
 
 
 @dataclass

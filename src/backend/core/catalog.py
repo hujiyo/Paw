@@ -8,22 +8,6 @@ schema 与执行函数在这里成对出现，注册表即是唯一真相。
 from typing import Any, Dict, List, Optional
 
 from core.tools import ToolRegistry, ToolSpec
-from display_formatters import (
-    format_default,
-    format_edit_file,
-    format_file_operation,
-    format_find_by_name,
-    format_grep_search,
-    format_list_dir,
-    format_load_url_content,
-    format_multi_edit_file,
-    format_read_file,
-    format_read_page,
-    format_run_command,
-    format_search_web,
-    format_todo_operation,
-    format_wait,
-)
 
 
 def _obj(properties: Dict[str, Any], required: Optional[List[str]] = None) -> Dict[str, Any]:
@@ -44,12 +28,6 @@ def build_registry(base_tools, web_tools) -> ToolRegistry:
     registry = ToolRegistry()
     # 供 agent 层读取待办与终端状态
     registry.todo_plan = lambda: getattr(base_tools, "_todo_plan", [])
-    registry.shell_snapshot = lambda: (
-        base_tools.async_shell.get_screen_snapshot()
-        if base_tools.async_shell.is_shell_open()
-        else ""
-    )
-
     t = base_tools
     w = web_tools
 
@@ -66,7 +44,6 @@ def build_registry(base_tools, web_tools) -> ToolRegistry:
             "limit": {"type": "integer", "description": "The number of lines to read."},
         }, ["file_path"]),
         handler=t.read_file,
-        display=format_read_file,
     ))
 
     registry.register(ToolSpec(
@@ -80,7 +57,6 @@ def build_registry(base_tools, web_tools) -> ToolRegistry:
             "content": {"type": "string", "description": "The content to write to the file."},
         }, ["file_path", "content"]),
         handler=t.write_to_file,
-        display=format_file_operation,
     ))
 
     registry.register(ToolSpec(
@@ -93,7 +69,6 @@ def build_registry(base_tools, web_tools) -> ToolRegistry:
             "file_path": {"type": "string", "description": "The path to the file or directory to delete"},
         }, ["file_path"]),
         handler=t.delete_file,
-        display=format_file_operation,
     ))
 
     registry.register(ToolSpec(
@@ -110,7 +85,6 @@ def build_registry(base_tools, web_tools) -> ToolRegistry:
             "replace_all": {"type": "boolean", "description": "Replace all occurrences (default false)."},
         }, ["file_path", "old_string", "new_string"]),
         handler=t.edit,
-        display=format_edit_file,
     ))
 
     registry.register(ToolSpec(
@@ -136,7 +110,6 @@ def build_registry(base_tools, web_tools) -> ToolRegistry:
             },
         }, ["file_path", "edits"]),
         handler=t.multi_edit,
-        display=format_multi_edit_file,
     ))
 
     registry.register(ToolSpec(
@@ -152,7 +125,6 @@ def build_registry(base_tools, web_tools) -> ToolRegistry:
             "type": {"type": "string", "enum": ["file", "directory", "any"], "description": "Type filter"},
         }, ["search_directory", "pattern"]),
         handler=t.find_by_name,
-        display=format_find_by_name,
     ))
 
     registry.register(ToolSpec(
@@ -169,7 +141,6 @@ def build_registry(base_tools, web_tools) -> ToolRegistry:
             "is_regex": {"type": "boolean", "description": "Treat query as a regular expression"},
         }, ["query", "search_path"]),
         handler=t.grep_search,
-        display=format_grep_search,
     ))
 
     registry.register(ToolSpec(
@@ -179,7 +150,6 @@ def build_registry(base_tools, web_tools) -> ToolRegistry:
             "directory_path": {"type": "string", "description": "Absolute path to the directory to list"},
         }, ["directory_path"]),
         handler=t.list_dir,
-        display=format_list_dir,
     ))
 
     registry.register(ToolSpec(
@@ -195,7 +165,6 @@ def build_registry(base_tools, web_tools) -> ToolRegistry:
             "blocking": {"type": "boolean", "description": "Accepted for compatibility"},
         }, ["command"]),
         handler=t.run_command,
-        display=format_run_command,
         timeout=60.0,
         shell=True,
         max_call_pairs=4,
@@ -225,7 +194,6 @@ def build_registry(base_tools, web_tools) -> ToolRegistry:
             "seconds": {"type": "number", "description": "Seconds to wait, integer or decimal"},
         }, ["seconds"]),
         handler=t.wait,
-        display=format_wait,
         timeout=120.0,
         max_call_pairs=3,
     ))
@@ -240,7 +208,6 @@ def build_registry(base_tools, web_tools) -> ToolRegistry:
             "todos": {"type": "array", "description": "Todo items", "items": TODO_ITEM},
         }, ["todos"]),
         handler=t.create_todo_list,
-        display=format_todo_operation,
     ))
 
     registry.register(ToolSpec(
@@ -250,7 +217,6 @@ def build_registry(base_tools, web_tools) -> ToolRegistry:
             "todos": {"type": "array", "description": "Todo items to add", "items": TODO_ITEM},
         }, ["todos"]),
         handler=t.add_todos,
-        display=format_todo_operation,
         max_call_pairs=5,
     ))
 
@@ -261,7 +227,6 @@ def build_registry(base_tools, web_tools) -> ToolRegistry:
             "todo_ids": {"type": "array", "items": {"type": "string"}, "description": "IDs to mark done"},
         }, ["todo_ids"]),
         handler=t.mark_todo_as_done,
-        display=format_todo_operation,
         max_call_pairs=5,
     ))
 
@@ -270,7 +235,6 @@ def build_registry(base_tools, web_tools) -> ToolRegistry:
         description="Read the current todo list and progress.",
         parameters=_obj({}),
         handler=t.read_todos,
-        display=format_todo_operation,
         max_call_pairs=1,
     ))
 
@@ -327,7 +291,6 @@ def build_registry(base_tools, web_tools) -> ToolRegistry:
             "query": {"type": "string", "description": "Search query"},
         }, ["query"]),
         handler=w.search_web,
-        display=format_search_web,
         timeout=60.0,
     ))
 
@@ -341,7 +304,6 @@ def build_registry(base_tools, web_tools) -> ToolRegistry:
             "url": {"type": "string", "description": "URL or 4-char ID from search_web results"},
         }, ["url"]),
         handler=w.load_url_content,
-        display=format_load_url_content,
         timeout=120.0,
     ))
 
@@ -352,7 +314,6 @@ def build_registry(base_tools, web_tools) -> ToolRegistry:
             "page_id": {"type": "string", "description": "4-character page ID from load_url_content"},
         }, ["page_id"]),
         handler=w.read_page,
-        display=format_read_page,
     ))
 
     return registry

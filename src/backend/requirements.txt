@@ -5,9 +5,7 @@
 pyyaml>=6.0
 requests>=2.31.0
 
-# Web 服务
-fastapi>=0.122.0
-uvicorn>=0.38.0
+# 网络访问（模型请求、Embedding、网页工具）
 aiohttp>=3.13.2
 
 # Web 工具

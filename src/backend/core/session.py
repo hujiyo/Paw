@@ -3,12 +3,9 @@
 """会话状态。
 
 内部模型是标准的 OpenAI 消息流（user / assistant / tool），因为这是模型
-真正消费的东西。对外通过 to_chunks() 投影成前端渲染需要的块结构。
-
-两者是同一份数据的不同视图，不存在第二份真相。
+真正消费的东西。界面需要的展示信息由各自渲染层从消息派生。
 """
 
-import json
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -24,8 +21,6 @@ class Message:
     name: Optional[str] = None
     # 模型输出的思维链。只用于展示，不参与后续请求。
     reasoning: Optional[str] = None
-    # 展示用附加信息（不参与模型请求）
-    display: Optional[Dict[str, Any]] = None
     success: bool = True
     timestamp: str = field(default_factory=lambda: datetime.now().isoformat())
 
@@ -64,8 +59,6 @@ class Message:
             data["name"] = self.name
         if self.reasoning:
             data["reasoning"] = self.reasoning
-        if self.display:
-            data["display"] = self.display
         return data
 
     @classmethod
@@ -77,7 +70,6 @@ class Message:
             tool_call_id=data.get("tool_call_id"),
             name=data.get("name"),
             reasoning=data.get("reasoning"),
-            display=data.get("display"),
             success=data.get("success", True),
             timestamp=data.get("timestamp") or datetime.now().isoformat(),
         )
@@ -103,7 +95,7 @@ class Session:
     messages: List[Message] = field(default_factory=list)
     created_at: str = field(default_factory=lambda: datetime.now().isoformat())
     updated_at: str = field(default_factory=lambda: datetime.now().isoformat())
-    # 被压缩掉的轮次数，用于在 UI 中显式告知用户
+    # 被压缩掉的轮次数
     compacted_turns: int = 0
     # 用户在新建对话时自定义的系统提示词，为空则用默认构建器
     custom_system_prompt: str = ""
@@ -168,7 +160,6 @@ class Session:
         name: str,
         output: str,
         success: bool,
-        display: Optional[Dict[str, Any]] = None,
         max_call_pairs: int = 0,
     ) -> Message:
         msg = Message(
@@ -176,7 +167,6 @@ class Session:
             output,
             tool_call_id=tool_call_id,
             name=name,
-            display=display,
             success=success,
         )
         self.messages.append(msg)
@@ -208,100 +198,6 @@ class Session:
                 continue
             result.append(msg.to_llm())
         return result
-
-    def to_chunks(self) -> List[Dict[str, Any]]:
-        """投影成前端渲染使用的块列表。
-
-        顺序与 messages 一致；assistant 消息里的 tool_calls 展开成独立的
-        tool_call 块，与工具结果块交替出现。
-        """
-        chunks: List[Dict[str, Any]] = []
-        for index, msg in enumerate(self.messages):
-            msg_id = f"m{index}"
-            if msg.role == "user":
-                chunks.append({
-                    "type": "user",
-                    "msg_id": msg_id,
-                    "content": msg.content,
-                    "timestamp": msg.timestamp,
-                    "tokens": msg.estimate_tokens(),
-                    "metadata": {},
-                })
-            elif msg.role == "assistant":
-                if msg.reasoning:
-                    chunks.append({
-                        "type": "reasoning",
-                        "msg_id": msg_id,
-                        "content": msg.reasoning,
-                        "timestamp": msg.timestamp,
-                        "tokens": 0,
-                        "metadata": {},
-                    })
-                if msg.content:
-                    chunks.append({
-                        "type": "assistant",
-                        "msg_id": msg_id,
-                        "content": msg.content,
-                        "timestamp": msg.timestamp,
-                        "tokens": msg.estimate_tokens(),
-                        "metadata": {"tool_calls": msg.tool_calls} if msg.tool_calls else {},
-                    })
-                for tc in msg.tool_calls or []:
-                    chunks.append({
-                        "type": "tool_call",
-                        "msg_id": msg_id,
-                        "content": json.dumps(tc, ensure_ascii=False),
-                        "timestamp": msg.timestamp,
-                        "tokens": 0,
-                        "metadata": {},
-                    })
-            elif msg.role == "tool":
-                chunks.append({
-                    "type": "tool_result",
-                    "msg_id": msg_id,
-                    "content": msg.content,
-                    "timestamp": msg.timestamp,
-                    "tokens": msg.estimate_tokens(),
-                    "metadata": {
-                        "tool_call_id": msg.tool_call_id or "",
-                        "name": msg.name or "",
-                        "success": msg.success,
-                        "display": msg.display,
-                    },
-                })
-        return chunks
-
-    def to_detailed(self) -> List[Dict[str, Any]]:
-        """消息编辑器使用的轮次视图。"""
-        chunks = self.to_chunks()
-        turns: List[Dict[str, Any]] = []
-        index = 0
-        while index < len(chunks):
-            chunk = chunks[index]
-            if chunk["type"] == "user":
-                turns.append({
-                    "turn_index": len(turns),
-                    "role": "user",
-                    "start_idx": index,
-                    "end_idx": index,
-                    "chunks": [dict(chunk, chunk_index=index)],
-                })
-                index += 1
-                continue
-            start = index
-            group = [dict(chunk, chunk_index=index)]
-            index += 1
-            while index < len(chunks) and chunks[index]["type"] != "user":
-                group.append(dict(chunks[index], chunk_index=index))
-                index += 1
-            turns.append({
-                "turn_index": len(turns),
-                "role": "assistant",
-                "start_idx": start,
-                "end_idx": index - 1,
-                "chunks": group,
-            })
-        return turns
 
     def count_turns(self) -> int:
         return sum(1 for m in self.messages if m.role == "user")

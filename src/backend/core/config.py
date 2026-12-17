@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 """应用配置：单一配置源。
 
-配置文件位置由环境变量 PAW_CONFIG_DIR 决定（Electron 传入 userData 目录）。
-未设置时回退到 ~/.paw，保证后端可独立运行。
+配置文件默认位于 ~/.paw/config.yaml；可用环境变量 PAW_CONFIG_DIR
+指定配置目录。会话数据库默认位于 ~/.paw/paw.db，可用 PAW_DATA_DIR 覆盖目录。
 
 密钥只存在于配置文件，不进入仓库。仓库内不再提供 config.yaml。
 """
@@ -106,7 +106,6 @@ class AppConfig:
     web: WebConfig = field(default_factory=WebConfig)
     context: ContextConfig = field(default_factory=ContextConfig)
     workspace: WorkspaceConfig = field(default_factory=WorkspaceConfig)
-    theme: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -133,8 +132,8 @@ def config_path() -> Path:
 def typed_dataclass(cls, raw: Any):
     """按字段声明类型转换配置值。
 
-    配置既可能来自手写 YAML，也可能来自前端表单（全部字符串）。不在这里
-    统一转换，坏值会一路走到业务代码，在那里才以奇怪的异常形式炸开。
+    配置来自手写 YAML，值可能与声明类型不一致。不在这里统一转换，
+    坏值会一路走到业务代码，在那里才以奇怪的异常形式炸开。
     """
     if not isinstance(raw, dict):
         return cls()
@@ -217,7 +216,6 @@ def build_config(raw: Dict[str, Any]) -> AppConfig:
         web=typed_dataclass(WebConfig, raw.get("web")),
         context=typed_dataclass(ContextConfig, context_raw),
         workspace=typed_dataclass(WorkspaceConfig, workspace_raw),
-        theme=raw.get("theme") or {},
     )
 
 
@@ -226,12 +224,3 @@ def save_config(config: AppConfig) -> None:
     payload = config.to_dict()
     with open(path, "w", encoding="utf-8") as f:
         yaml.safe_dump(payload, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
-
-
-def public_config(config: AppConfig) -> Dict[str, Any]:
-    """返回给前端的配置原样返回。
-
-    这是本机回环接口，只有本机进程能访问；如果把 key 打码，设置界面保存时
-    会把打码值写回去，导致密钥被破坏。
-    """
-    return config.to_dict()

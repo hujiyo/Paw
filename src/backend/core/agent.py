@@ -10,7 +10,7 @@
 停止：外部 set_stop() 置位，模型流式阶段通过抛异常中断，工具阶段在
 下一个工具开始前中断。中断点都会落盘已产生的部分内容。
 
-内核不认识 WebSocket、不认识 UI 语义，只通过 EventSink 发事件。
+内核不关心事件由谁消费，只通过 EventSink 发出语义事件。
 """
 
 import asyncio
@@ -201,7 +201,7 @@ class AgentKernel:
                 # 截断必须说出来：用户看到的断句和"模型不会写"是两回事
                 self._sys(
                     f"[模型] 输出达到长度上限（{self.llm.max_tokens} tokens）被截断，"
-                    "可在设置中调高最大输出长度",
+                    "可在配置文件中调高 api.max_tokens",
                     "error",
                 )
 
@@ -255,7 +255,6 @@ class AgentKernel:
             })
 
             args: Dict[str, Any] = {}
-            display = None
             if spec is None:
                 output, success = f"错误: 未知工具 {name}", False
             else:
@@ -268,11 +267,6 @@ class AgentKernel:
                 else:
                     result = await execute_tool(spec, args)
                     output, success = result.output, result.success
-                    try:
-                        display = spec.display(args, output, success)
-                    except Exception as e:
-                        # 展示层失败不应影响工具结果本身，但要可见
-                        self._sys(f"[展示格式化失败] {spec.name}: {e}", "dim")
                     if result.raw and result.raw.get("shell_just_opened"):
                         self._sys("[终端] 共享终端已启动", "dim")
 
@@ -281,22 +275,15 @@ class AgentKernel:
                 name=name,
                 output=output,
                 success=success,
-                display=display,
                 max_call_pairs=spec.max_call_pairs if spec else 0,
             )
-            if spec and spec.shell:
-                self._emit(ev.TERMINAL_OUTPUT, {
-                    "content": self._shell_output(),
-                    "is_open": True,
-                })
             self.store.mark_dirty(self.session)
 
             self._emit(ev.TOOL_RESULT, {
                 "id": call_id,
                 "name": name,
-                "display": display,
                 "success": success,
-                "raw_response": {"success": success, "result": output},
+                "output": output,
             })
 
             if name == "stay_silent" and success:
@@ -312,8 +299,7 @@ class AgentKernel:
     def _discard_silent_turn(self) -> None:
         """stay_silent：移除本轮最后一条 user 之后的内容，保留用户输入本身。
 
-        前端在收到 stay_silent 时只移除助手卡片，因此这里也必须保留
-        用户消息，否则刷新后用户会发现自己说的话不见了。
+        只丢弃本轮产生的助手文本与工具块，保留用户输入本身。
         """
         assert self.session is not None
         messages = self.session.messages
@@ -366,7 +352,7 @@ class AgentKernel:
         """思维链走独立通道，不混入正文。
 
         部分模型会边思考边输出正文，两者交替到达；一旦开始出正文就
-        结束思考块，避免前端把正文挤进折叠区。
+        结束思考块，让渲染层知道后面的文本是正文。
         """
         if self._stop.is_set():
             raise StopRequested()
@@ -414,13 +400,6 @@ class AgentKernel:
         self.store.flush()
         self._sys("[已停止]", "dim")
         return TurnOutcome(completed=True, stopped=True, final_text=final_text)
-
-    def _shell_output(self) -> str:
-        """从工具实现层读取终端当前屏幕内容。"""
-        getter = getattr(self.registry, "shell_snapshot", None)
-        if callable(getter):
-            return getter() or ""
-        return ""
 
     def _refresh_status(self) -> None:
         if self.session is None:
