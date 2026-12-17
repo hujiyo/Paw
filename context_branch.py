@@ -736,15 +736,24 @@ class ContextBranchManager:
         if not self.active_branch:
             return {"success": False, "error": "没有活跃的分支"}
         
-        result = self.active_branch.exit_branch()
+        branch = self.active_branch
+        if branch.is_active:
+            result = branch.exit_branch()
+        else:
+            result = {
+                "success": True,
+                "message": "已退出上下文编辑模式",
+                "operations_count": len(branch.edit_operations),
+                "changes_committed": branch.changes_committed,
+            }
         
         if result["success"]:
             # 记录到历史
             self.branch_history.append({
                 "timestamp": datetime.now().isoformat(),
-                "trigger": self.active_branch.trigger.value,
-                "operations": len(self.active_branch.edit_operations),
-                "committed": self.active_branch.changes_committed
+                "trigger": branch.trigger.value,
+                "operations": len(branch.edit_operations),
+                "committed": branch.changes_committed
             })
             
             self.active_branch = None
@@ -764,4 +773,3 @@ class ContextBranchManager:
         # 导入放在方法内部避免循环导入
         from tool_registry import ToolRegistry
         return ToolRegistry.get_schemas()
-

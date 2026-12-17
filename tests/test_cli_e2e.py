@@ -261,6 +261,48 @@ class CliHarnessE2ETests(unittest.TestCase):
         self.assertEqual(len(sessions), 1)
         self.assertEqual(sessions[0]["turn_count"], 1)
 
+    def test_context_usage_and_auto_edit_commands(self):
+        def exit_turn(call_id):
+            return {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": "exit_branch", "arguments": "{}"},
+                    }
+                ]
+            }
+
+        turns = [exit_turn("call_exit_1"), exit_turn("call_exit_2")]
+        with FakeLLMServer(turns) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "/context\n/context stats\n/context auto-edit\n"
+                "/ctx auto-edit\n/context stats\n/exit\n",
+            )
+
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("上下文用量", out)
+            self.assertIn("fake-model ·", out)
+            self.assertIn("/ 64k tokens", out)
+            for label in ("系统提示词", "工具定义", "技能清单", "对话消息", "工具结果", "终端屏幕"):
+                self.assertIn(label, out)
+            self.assertIn("已用总计", out)
+            self.assertIn("剩余空间", out)
+            self.assertIn("估算口径", out)
+            self.assertEqual(out.count("[优化结果]"), 2)
+            self.assertIn("手动触发次数: 2", out)
+            self.assertNotIn("上下文优化失败", out)
+            self.assertEqual(len(server.requests), 2)
+            for request in server.requests:
+                body = request["body"]
+                self.assertFalse(body["stream"])
+                names = [tool["function"]["name"] for tool in body["tools"]]
+                self.assertIn("compress_chunks", names)
+                self.assertIn("exit_branch", names)
+                self.assertNotIn("read_file", names)
+
 
 if __name__ == "__main__":
     unittest.main()

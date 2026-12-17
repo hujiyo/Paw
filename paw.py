@@ -31,6 +31,7 @@ if sys.platform == "win32":
 from autostatus import AutoStatus
 from tools import BaseTools
 from chunk_system import ChunkManager, ChunkType, Chunk
+from context_usage import build_context_usage
 from tool_definitions import TOOLS_SCHEMA, register_all_tools, register_web_tools, get_tools_schema
 from web_tools import WebTools
 from tool_registry import ToolRegistry
@@ -345,14 +346,26 @@ class Paw:
         return True
 
     def _show_status(self) -> None:
+        usage = self._get_context_usage()
         self.ui.print_dim(
             f"[状态] 会话: {self.current_session_id or '未开始'} | 工作目录: {self.workspace_dir}"
         )
         self.ui.print_dim(
             f"[状态] 模型: {self.model} | 模式: {self.current_mode} | "
-            f"上下文: {self.chunk_manager.current_tokens}/{self.chunk_manager.max_tokens} tokens | "
+            f"上下文: {usage.total}/{usage.budget} tokens | "
             f"语块: {len(self.chunk_manager.chunks)}"
         )
+
+    def _get_context_usage(self):
+        """实时估算当前上下文占用。"""
+        return build_context_usage(
+            self.chunk_manager,
+            self.model,
+            skills_prompt=self.tools.get_skills_prompt(),
+        )
+
+    def _show_context_usage(self) -> None:
+        self.ui.show_context_usage(self._get_context_usage())
 
     def _handle_sigint(self, signum, frame) -> None:
         """生成中把 Ctrl+C 转为当前轮次的停止请求；空闲时取消输入。"""
@@ -1182,11 +1195,11 @@ class Paw:
         self.ui.print_dim("="*50)
         
         # 显示当前状态
-        current_tokens = self.chunk_manager.current_tokens
-        max_tokens = self.chunk_manager.max_tokens
-        usage_ratio = current_tokens / max_tokens * 100
-        
-        self.ui.print_dim(f"当前Token使用: {current_tokens}/{max_tokens} ({usage_ratio:.1f}%)")
+        usage_before = self._get_context_usage()
+        self.ui.print_dim(
+            f"当前Token使用: {usage_before.total}/{usage_before.budget} "
+            f"({usage_before.percent:.1f}%)"
+        )
         self.ui.print_dim(f"当前Chunk数量: {len(self.chunk_manager.chunks)}")
         
         # 执行优化
@@ -1202,9 +1215,11 @@ class Paw:
                 self.ui.print_dim(f"  节省Token: {result.get('tokens_saved', 0)}")
                 
                 # 显示优化后状态
-                new_tokens = self.chunk_manager.current_tokens
-                new_ratio = new_tokens / max_tokens * 100
-                self.ui.print_dim(f"\n优化后Token使用: {new_tokens}/{max_tokens} ({new_ratio:.1f}%)")
+                usage_after = self._get_context_usage()
+                self.ui.print_dim(
+                    f"\n优化后Token使用: {usage_after.total}/{usage_after.budget} "
+                    f"({usage_after.percent:.1f}%)"
+                )
             else:
                 self.ui.print_dim(f"\n未执行优化: {result.get('reason', result.get('error', '未知'))}")
                 
@@ -1235,9 +1250,8 @@ class Paw:
                 print(f"  {i}. {record['timestamp'][:19]} - {record['trigger']} - {record['operations']}次操作")
         
         # 当前状态
-        current_tokens = self.chunk_manager.current_tokens
-        max_tokens = self.chunk_manager.max_tokens
-        print(f"\n当前Token使用: {current_tokens}/{max_tokens} ({current_tokens/max_tokens*100:.1f}%)")
+        usage = self._get_context_usage()
+        print(f"\n当前Token使用: {usage.total}/{usage.budget} ({usage.percent:.1f}%)")
         print(f"当前Chunk数量: {len(self.chunk_manager.chunks)}")
         print("="*50 + "\n")
     
@@ -1431,14 +1445,18 @@ class Paw:
                         self.ui.print_dim("[会话] 没有可保存的对话内容")
                     continue
                 
-                if user_input == '/context' or user_input == '/ctx':
-                    # 手动触发上下文优化
-                    await self._enter_context_branch_mode()
-                    continue
-                
-                if user_input == '/context stats':
-                    # 显示上下文管理统计
-                    self._show_context_stats()
+                context_parts = user_input.split()
+                if context_parts and context_parts[0] in ('/context', '/ctx'):
+                    if len(context_parts) == 1:
+                        self._show_context_usage()
+                    elif context_parts[1:] == ['auto-edit']:
+                        await self._enter_context_branch_mode()
+                    elif context_parts[1:] == ['stats']:
+                        self._show_context_stats()
+                    else:
+                        self.ui.print_dim(
+                            "用法: /context | /context auto-edit | /context stats（/ctx 同义）"
+                        )
                     continue
 
                 if user_input.startswith('/mode'):

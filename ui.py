@@ -10,6 +10,7 @@ import sys
 import json
 import re
 import shutil
+import unicodedata
 from datetime import datetime
 from typing import Optional, Dict, List, Any
 from colorama import init, Fore, Back, Style
@@ -23,6 +24,25 @@ else:
 
 # 初始化colorama
 init(autoreset=True)
+
+
+def _display_width(text: str) -> int:
+    """计算文本在终端中的显示宽度。"""
+    return sum(
+        2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        for char in text
+    )
+
+
+def _pad_display(text: str, width: int) -> str:
+    return text + " " * max(0, width - _display_width(text))
+
+
+def _format_token_count(value: int) -> str:
+    if value >= 1000:
+        return f"{value / 1000:.1f}".rstrip("0").rstrip(".") + "k"
+    return str(value)
+
 
 class UI:
     """
@@ -625,6 +645,65 @@ class UI:
     def show_command_help(self, help_text: str):
         """显示命令帮助"""
         self.print_dim(help_text)
+
+    def show_context_usage(self, usage):
+        """显示当前上下文的分类 token 估算。"""
+        dim = self.COLORS['dim']
+        reset = Style.RESET_ALL
+        label_width = 16
+        bar_width = 20
+        budget = usage.budget
+        used = _format_token_count(usage.total)
+        limit = _format_token_count(budget)
+
+        print()
+        print(f"  {Style.BRIGHT}上下文用量{reset}")
+        print(f"  {dim}{'─' * self.CONTENT_WIDTH}{reset}")
+        print(f"  {usage.model} · {used} / {limit} tokens ({usage.percent:.1f}%)")
+        print()
+        print(f"  {dim}按类别估算：{reset}")
+        for category in usage.categories:
+            label = _pad_display(category.label, label_width)
+            ratio = (
+                min(max(category.tokens / budget, 0.0), 1.0)
+                if budget > 0
+                else 0.0
+            )
+            filled = round(ratio * bar_width)
+            if category.tokens > 0 and filled == 0:
+                filled = 1
+            filled = min(filled, bar_width)
+            bar = (
+                f"{Fore.CYAN}{'█' * filled}{reset}"
+                f"{dim}{'░' * (bar_width - filled)}{reset}"
+            )
+            tokens = _format_token_count(category.tokens)
+            percent = category.tokens / budget * 100 if budget > 0 else 0.0
+            print(
+                f"  {label} {bar}  {tokens:>7}  ({percent:.1f}%)"
+            )
+        print(f"  {dim}{'─' * self.CONTENT_WIDTH}{reset}")
+        free_percent = usage.free / budget * 100 if budget > 0 else 0.0
+        blank_bar = " " * bar_width
+        print(
+            f"  {_pad_display('已用总计', label_width)} "
+            f"{blank_bar}  {used:>7}  ({usage.percent:.1f}%)"
+        )
+        print(
+            f"  {_pad_display('剩余空间', label_width)} "
+            f"{blank_bar}  {_format_token_count(usage.free):>7}  "
+            f"({free_percent:.1f}%)"
+        )
+        if usage.total > budget:
+            over = _format_token_count(usage.total - budget)
+            print(f"  {Fore.YELLOW}已超出预算 {over}{reset}")
+        print()
+        if usage.calibration_samples:
+            basis = f"已按服务端 usage 校准（{usage.calibration_samples} 次样本）"
+        else:
+            basis = "尚未收到服务端 usage，使用未校准估算"
+        print(f"  {dim}估算口径：本地 token 估算，{basis}{reset}")
+        print()
 
     # ==================== 调试信息 ====================
     

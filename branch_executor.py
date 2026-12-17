@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from context_branch import ContextBranch, ContextBranchManager, BranchTrigger
 from chunk_system import ChunkType
+from context_usage import build_context_usage
 from tool_registry import ToolRegistry
 from tool_definitions import register_branch_tools, activate_branch_mode, deactivate_branch_mode
 from call import LLMClient, LLMConfig
@@ -339,7 +340,10 @@ class AutoContextManager:
             return {"triggered": False, "error": str(e)}
         
         # 记录优化前状态
-        before_tokens = self.branch_manager.main_chunk_manager.current_tokens
+        main_chunk_manager = self.branch_manager.main_chunk_manager
+        before_tokens = build_context_usage(
+            main_chunk_manager, self.executor_config.model
+        ).total
         
         # 创建执行器
         executor = BranchExecutor(
@@ -352,7 +356,9 @@ class AutoContextManager:
         result = await executor.run(initial_instruction=instruction)
         
         # 记录优化后状态
-        after_tokens = self.branch_manager.main_chunk_manager.current_tokens
+        after_tokens = build_context_usage(
+            main_chunk_manager, self.executor_config.model
+        ).total
         tokens_saved = before_tokens - after_tokens
         
         # 更新统计
