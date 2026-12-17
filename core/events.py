@@ -41,7 +41,7 @@ SHOW_ERROR = "show_error"
 
 @dataclass
 class NullSink:
-    """不发送任何事件的实现，用于测试或纯后端运行。"""
+    """不发送任何事件的实现，用于测试或无界面运行。"""
 
     def emit(self, event: str, data: Dict[str, Any]) -> None:
         return None

@@ -8,18 +8,20 @@
 """
 
 import asyncio
+import copy
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from core import events as ev
 from core.agent import AgentKernel, TurnOutcome
 from core.catalog import build_registry, register_memory_tools
 from core.config import AppConfig, data_dir, load_config, resolve_api_key
-from core.context import ContextBudget
+from core.context import BudgetReport, ContextBudget
 from core.llm import LLMClient
 from core.prompts import SystemPromptBuilder
 from core.session import Session
 from core.storage import SessionStore
+from core.tokens import count_json
 
 
 class PawApp:
@@ -223,6 +225,28 @@ class PawApp:
         self.store.flush()
         self._emit_status()
         return True
+
+    def preview_context(self) -> Tuple[List[Dict[str, Any]], Optional[BudgetReport]]:
+        """返回下一次请求会发送的消息与预算报告，不修改当前会话。"""
+        session = self.kernel.session
+        if session is None:
+            return [], None
+        system_prompt = self.kernel.build_system_prompt(session)
+        tools_tokens = count_json(self.registry.schemas())
+        reserve = min(4096, max(512, self.llm.max_tokens))
+        budget = ContextBudget(
+            max_tokens=self.budget.max_tokens,
+            keep_recent_turns=self.budget.keep_recent_turns,
+        )
+        preview = copy.deepcopy(session)
+        messages, report = budget.fit(
+            preview,
+            system_prompt,
+            tools_tokens,
+            lambda s: s.to_llm_messages(system_prompt),
+            reserve=reserve,
+        )
+        return messages, report
 
     # ---------- 模型 / 模式 ----------
 

@@ -26,16 +26,16 @@ Paw 是一个在终端运行的 AI Agent。内核是一个自研的对话循环�
 4. 安装依赖：
 
    ```powershell
-   .\paw_env\python.exe -m pip install -r .\src\backend\requirements.txt
+   .\paw_env\python.exe -m pip install -r .\requirements.txt
    ```
 
 ### 2. 准备配置
 
-把示例配置复制为 `~/.paw/config.yaml`（Windows 下为 `%USERPROFILE%\.paw\config.yaml`），填写 `api.url`、`api.key`、`api.model`：
+把示例配置复制为 `~/.paw/config.yaml`（Windows 下为 `%USERPROFILE%\.paw\config.yaml`），填写 `api.url`、`api.key` 或 `api.key_env`、`api.model`：
 
 ```powershell
 New-Item -ItemType Directory -Force "$HOME\.paw" | Out-Null
-Copy-Item .\src\backend\config.example.yaml "$HOME\.paw\config.yaml"
+Copy-Item .\config.example.yaml "$HOME\.paw\config.yaml"
 ```
 
 配置目录也可以由环境变量 `PAW_CONFIG_DIR` 指定。
@@ -43,28 +43,28 @@ Copy-Item .\src\backend\config.example.yaml "$HOME\.paw\config.yaml"
 ### 3. 启动
 
 ```powershell
-.\paw.cmd
+.\scripts\paw.bat
 ```
 
 或指定工作目录：
 
 ```powershell
-.\paw.cmd D:\work\my-project
+.\scripts\paw.bat D:\work\my-project
 ```
 
 也可以直接调用 Python 入口：
 
 ```powershell
-.\paw_env\python.exe .\src\backend\paw.py D:\work\my-project
+.\paw_env\python.exe .\paw.py D:\work\my-project
 ```
 
 工作目录的优先级是：命令行参数 → 配置中的 `workspace.home_dir` → 用户主目录。
 
 ## 交互
 
-- 直接输入文字即可对话；`Paw>` 是模型回复，工具调用以 `→ 工具名(参数)` 和 `✓ / ✗` 结果行显示。
+- 直接输入文字即可对话。`>` 是用户输入提示符；模型回复以绿色逐字流式输出，工具调用显示为 `🔨 工具名(参数)`，工具结果以灰色摘要显示。
 - 生成过程中按 `Ctrl+C` 中断当前回复；空闲时按 `Ctrl+C` 取消当前输入行。
-- 输入 `exit`、`quit` 或 `/exit`、`/quit` 退出。
+- 输入 `exit`、`quit`、`bye` 或 `/exit`、`/quit`、`/bye` 退出。
 
 | 指令 | 说明 |
 |------|------|
@@ -78,6 +78,8 @@ Copy-Item .\src\backend\config.example.yaml "$HOME\.paw\config.yaml"
 | `/load <id>` | 载入指定会话并显示历史消息 |
 | `/delete-session <id>` | 删除非当前会话 |
 | `/clear` | 清空当前会话的消息 |
+| `/messages` | 查看原始消息历史（OpenAI 格式，调试用） |
+| `/chunks` | 查看下一次请求会发送的上下文与预算压缩结果 |
 | `/retry <n>` | 重试第 n 个用户轮次（从 0 开始） |
 | `/continue` | 用“继续”指令续写上一轮回复 |
 | `/memory [关键词]` | 查看记忆，或按关键词检索记忆 |
@@ -86,7 +88,7 @@ Copy-Item .\src\backend\config.example.yaml "$HOME\.paw\config.yaml"
 
 ## 配置
 
-真实配置文件位于 `~/.paw/config.yaml`，字段见 `src/backend/config.example.yaml`，主要分组：
+真实配置文件位于 `~/.paw/config.yaml`，字段见 `config.example.yaml`，主要分组：
 
 - `identity`：Paw 的名字、用户名与称呼
 - `api`：模型服务地址、密钥、模型名、协议类型（`style`：`auto` / `openai` / `anthropic` / `azure`）、温度、最大输出与厂商私有字段；`api.key_env` 填环境变量名时从该变量读取密钥并优先于 `api.key`，密钥不写入配置
@@ -96,38 +98,38 @@ Copy-Item .\src\backend\config.example.yaml "$HOME\.paw\config.yaml"
 - `web`：网页搜索与阅读配置
 - `memory` / `recall`：可选记忆系统与回忆判断
 
-会话数据库默认位于 `~/.paw/paw.db`，可用环境变量 `PAW_DATA_DIR` 指定其他目录。仓库只保留 `src/backend/config.example.yaml`，不要提交真实配置或密钥。
+会话数据库默认位于 `~/.paw/paw.db`，可用环境变量 `PAW_DATA_DIR` 指定其他目录。仓库只保留 `config.example.yaml`，不要提交真实配置或密钥。
 
 ## 目录结构
 
 ```
 Paw/
-├── paw.cmd                     # Windows 启动器
-├── src/
-│   └── backend/
-│       ├── paw.py              # 终端入口：解析参数、启动应用与终端
-│       ├── cli.py              # 终端交互：输入循环、斜杠命令与事件渲染
-│       ├── core/
-│       │   ├── agent.py        # 一轮对话状态机
-│       │   ├── app.py          # 无界面应用层：会话、模型、模式与记忆操作
-│       │   ├── tools.py        # 工具执行器与注册表
-│       │   ├── catalog.py      # 工具目录（唯一 schema 来源）
-│       │   ├── context.py      # 上下文预算与压缩
-│       │   ├── storage.py      # SQLite 会话存储
-│       │   ├── session.py      # 会话数据模型
-│       │   ├── llm.py          # 模型客户端入口
-│       │   ├── providers/      # 协议适配（OpenAI / Anthropic / Azure）
-│       │   ├── tokens.py       # token 估算与校准
-│       │   ├── config.py       # 配置读写
-│       │   ├── prompts.py      # 系统提示词构建
-│       │   └── events.py       # 运行事件定义
-│       ├── tools.py            # 工具实现（文件、终端、Todo、Skill）
-│       ├── terminal.py         # 共享异步终端
-│       ├── memory.py           # 可选记忆系统
-│       ├── prompts.py          # 基础提示词与模式提示词
-│       ├── config.example.yaml
-│       └── requirements.txt
-├── paw_env/                    # Python 环境（不提交）
+├── paw.py              # 终端入口：参数、交互循环、事件渲染与命令
+├── core/
+│   ├── agent.py        # 一轮对话状态机
+│   ├── app.py          # 无界面应用层：会话、模型、模式与记忆操作
+│   ├── tools.py        # 工具执行器与注册表
+│   ├── catalog.py      # 工具目录（唯一 schema 来源）
+│   ├── context.py      # 上下文预算与压缩
+│   ├── storage.py      # SQLite 会话存储
+│   ├── session.py      # 会话数据模型
+│   ├── llm.py          # 模型客户端入口
+│   ├── providers/      # 协议适配（OpenAI / Anthropic / Azure）
+│   ├── tokens.py       # token 估算与校准
+│   ├── config.py       # 配置读写
+│   ├── prompts.py      # 系统提示词构建
+│   └── events.py       # 运行事件定义
+├── tools.py            # 工具实现（文件、终端、Todo、Skill）
+├── terminal.py         # 共享异步终端
+├── memory.py           # 可选记忆系统
+├── prompts.py          # 基础提示词与模式提示词
+├── config.example.yaml
+├── requirements.txt
+├── scripts/
+│   └── paw.bat         # Windows 启动器
+├── LICENSE
+├── README.md
+└── paw_env/            # Python 环境（不提交）
 ```
 
 内核通过事件接口向外发出流式文本、工具调用、待办更新与系统消息，终端渲染器消费这些事件；应用层不依赖终端。
