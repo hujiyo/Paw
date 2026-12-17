@@ -113,10 +113,6 @@ class UI:
         # 当前行号跟踪（用于 gotoxy 定位）
         self._current_row = 1
         
-        # 主屏幕对话区域起始行号（logo 和状态栏之后）
-        # 用于编辑后重新渲染对话历史
-        self._conversation_start_row = 1
-
     def clear_screen(self):
         """清屏并复位光标"""
         sys.stdout.write("\033[2J\033[H")
@@ -136,75 +132,6 @@ class UI:
         sys.stdout.write("\033[?1049l")  # 返回主屏幕
         sys.stdout.flush()
     
-    def clear_from_row(self, row: int):
-        """清除从指定行到屏幕底部的所有内容
-        
-        Args:
-            row: 起始行号 (1-based)
-        """
-        self.move_cursor(row, 1)
-        sys.stdout.write("\033[J")  # 清除从光标到屏幕底部
-        sys.stdout.flush()
-    
-    def scroll_up(self, lines: int = 1):
-        """向上滚动屏幕"""
-        sys.stdout.write(f"\033[{lines}S")
-        sys.stdout.flush()
-    
-    def get_cursor_position(self) -> tuple:
-        """获取当前光标位置
-        
-        Returns:
-            (row, col) 元组，1-based
-        """
-        # 发送查询序列
-        sys.stdout.write("\033[6n")
-        sys.stdout.flush()
-        
-        # 读取响应（格式: ESC[row;colR）
-        if sys.platform == "win32":
-            import msvcrt
-            response = ""
-            while True:
-                ch = msvcrt.getwch()
-                response += ch
-                if ch == 'R':
-                    break
-        else:
-            import termios
-            import tty
-            fd = sys.stdin.fileno()
-            old_settings = termios.tcgetattr(fd)
-            try:
-                tty.setraw(fd)
-                response = ""
-                while True:
-                    ch = sys.stdin.read(1)
-                    response += ch
-                    if ch == 'R':
-                        break
-            finally:
-                termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-        
-        # 解析响应
-        try:
-            # 格式: \x1b[row;colR
-            match = re.search(r'\[(\d+);(\d+)R', response)
-            if match:
-                return (int(match.group(1)), int(match.group(2)))
-        except:
-            pass
-        return (1, 1)
-    
-    def mark_conversation_start(self):
-        """标记对话区域的起始位置（在 logo 和状态栏之后调用）"""
-        row, _ = self.get_cursor_position()
-        self._conversation_start_row = row
-    
-    def get_conversation_start_row(self) -> int:
-        """获取对话区域的起始行号"""
-        return self._conversation_start_row
-
     def move_cursor(self, row: int, col: int):
         """移动光标到指定位置 (1-based)"""
         sys.stdout.write(f"\033[{row};{col}H")
@@ -622,8 +549,10 @@ class UI:
         """
         from chunk_system import ChunkType
         
-        # 移动到对话起始位置并清除之后的所有内容
-        self.clear_from_row(self._conversation_start_row)
+        # 清屏并重建标题、状态栏和对话历史
+        self.clear_screen()
+        self.print_welcome()
+        self.show_status_bar(model, autostatus)
         
         # 重新渲染每个 chunk（保持与原始打印一致的格式）
         for chunk in chunks:

@@ -1216,9 +1216,6 @@ class Paw:
                 self.ui.print_error(f"[Memory] 初始化失败，将以无记忆模式运行: {e}")
                 self.memory_manager = None
         
-        # 标记对话区域起始位置（用于编辑后重渲染）
-        self.ui.mark_conversation_start()
-        
         # 主循环
         while True:
             try:
