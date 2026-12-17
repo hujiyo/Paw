@@ -7,12 +7,65 @@ import subprocess
 import json
 import tempfile
 import shutil
+import yaml
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 import time
 import sys
 from tool_errors import ToolError
 from terminal import ThreadedTerminal
+
+
+_SKILL_SCRIPT_SUFFIXES = (".py", ".sh", ".bat", ".ps1", ".js")
+_SKILL_SCRIPT_INTERPRETERS = {
+    ".ps1": ("pwsh", "powershell"),
+    ".sh": ("bash",),
+    ".bat": ("cmd.exe", "cmd"),
+    ".js": ("node",),
+}
+
+
+def _skills_root() -> Path:
+    """当前用户的技能目录：~/.paw/skills。每次调用按当前 HOME/USERPROFILE 解析。"""
+    return (Path.home() / ".paw" / "skills").resolve()
+
+
+def _parse_skill_frontmatter(content: str) -> Tuple[Dict[str, Any], str]:
+    """解析 SKILL.md 开头的 YAML frontmatter，返回 (metadata, body)。"""
+    lines = content.splitlines()
+    start = next((i for i, line in enumerate(lines) if line.strip()), None)
+    if start is None:
+        return {}, ""
+    if lines[start].strip() != "---":
+        return {}, content.strip()
+    end = next(
+        (i for i in range(start + 1, len(lines)) if lines[i].strip() == "---"),
+        None,
+    )
+    if end is None:
+        raise ValueError("YAML frontmatter 缺少结束标记 '---'")
+    raw = "\n".join(lines[start + 1:end])
+    if raw.strip():
+        try:
+            metadata = yaml.safe_load(raw)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"YAML frontmatter 解析失败: {exc}") from exc
+    else:
+        metadata = {}
+    if metadata is None:
+        metadata = {}
+    if not isinstance(metadata, dict):
+        raise ValueError("YAML frontmatter 必须是键值映射")
+    body = "\n".join(lines[end + 1:]).strip()
+    return metadata, body
+
+
+def _find_executable(candidates: Tuple[str, ...]) -> Optional[str]:
+    for candidate in candidates:
+        path = shutil.which(candidate)
+        if path:
+            return path
+    return None
 
 
 class BaseTools:
@@ -684,7 +737,312 @@ class BaseTools:
         except ValueError:
             # 如果路径试图逃出沙盒（如使用 ../..），强制返回沙盒根目录
             return self.sandbox_dir
-    
+
+    # ============================================================
+    # Skill 工具
+    # ============================================================
+
+    def _resolve_skill_dir(self, skill_name: str) -> Tuple[Optional[Path], Optional[str]]:
+        """解析技能目录，并确保它位于 ~/.paw/skills 内。"""
+        if not isinstance(skill_name, str) or not skill_name.strip():
+            return None, "Error: skill_name 必须是非空字符串"
+        if (
+            skill_name != skill_name.strip()
+            or skill_name in (".", "..")
+            or any(ch in skill_name for ch in ("/", "\\", "\x00", ":"))
+        ):
+            return None, f"Error: 非法的 Skill 名称 '{skill_name}'"
+        skills_dir = _skills_root()
+        try:
+            skill_dir = (skills_dir / skill_name).resolve()
+            skill_dir.relative_to(skills_dir)
+        except (ValueError, OSError):
+            return None, f"Error: Skill '{skill_name}' is outside the skills directory."
+        if skill_dir == skills_dir or not skill_dir.is_dir():
+            return None, f"Error: Skill '{skill_name}' not found at {skill_dir}"
+        return skill_dir, None
+
+    def _resolve_script_path(
+        self, skill_dir: Path, script_name: str
+    ) -> Tuple[Optional[Path], Optional[str]]:
+        """解析技能脚本路径，只允许 scripts/ 内且类型受支持的常规文件。"""
+        if not isinstance(script_name, str) or not script_name.strip():
+            return None, "Error: script_name 必须是非空字符串"
+        if "\x00" in script_name:
+            return None, f"Error: 非法的脚本路径 '{script_name}'"
+        scripts_dir = (skill_dir / "scripts").resolve()
+        if not scripts_dir.is_dir():
+            return None, f"Error: scripts directory not found for skill '{skill_dir.name}'"
+        raw_path = Path(script_name)
+        if raw_path.is_absolute() or raw_path.drive or ".." in raw_path.parts:
+            return (
+                None,
+                "Error: Script path must be relative to the skill's scripts directory "
+                "and must not contain '..'.",
+            )
+        try:
+            script_path = (scripts_dir / raw_path).resolve()
+            script_path.relative_to(scripts_dir)
+        except (ValueError, OSError):
+            return None, "Error: Script path escapes the scripts directory."
+        if script_path == scripts_dir or not script_path.is_file():
+            return None, f"Error: Script '{script_name}' not found at {script_path}"
+        extension = script_path.suffix.lower()
+        if extension not in _SKILL_SCRIPT_SUFFIXES:
+            supported = ", ".join(_SKILL_SCRIPT_SUFFIXES)
+            return (
+                None,
+                f"Error: Unsupported script type '{extension or '(none)'}' for "
+                f"'{script_name}'. Supported types: {supported}",
+            )
+        return script_path, None
+
+    def load_skill(
+        self,
+        skill_name: str,
+        include_reference: bool = True,
+        include_examples: bool = True,
+    ) -> str:
+        """加载 Skill：返回去掉 frontmatter 的 SKILL.md 正文、相关文档与脚本清单。
+
+        reference.md 与 examples.md 仅在文件存在且对应开关为真时附加；
+        scripts/ 下列出可直接交给 run_skill_script 的脚本文件名。
+        """
+        skill_dir, error = self._resolve_skill_dir(skill_name)
+        if error:
+            return error
+        skill_md = skill_dir / "SKILL.md"
+        if not skill_md.is_file():
+            return (
+                f"Error: Skill '{skill_name}' not found. "
+                f"SKILL.md does not exist at {skill_md}"
+            )
+        try:
+            content = skill_md.read_text(encoding="utf-8-sig")
+            _metadata, body = _parse_skill_frontmatter(content)
+        except (OSError, ValueError) as exc:
+            return f"Error: Failed to read skill '{skill_name}': {exc}"
+
+        parts = [
+            f"Base Path: {skill_dir}",
+            "",
+            "## SKILL.md",
+            "",
+            body,
+        ]
+        if include_reference:
+            reference_md = skill_dir / "reference.md"
+            if reference_md.is_file():
+                try:
+                    reference_content = reference_md.read_text(
+                        encoding="utf-8-sig"
+                    ).strip()
+                except OSError as exc:
+                    return (
+                        f"Error: Failed to read reference.md for skill "
+                        f"'{skill_name}': {exc}"
+                    )
+                parts.extend([
+                    "",
+                    "",
+                    "## reference.md (Detailed Documentation)",
+                    "",
+                    reference_content,
+                ])
+        if include_examples:
+            examples_md = skill_dir / "examples.md"
+            if examples_md.is_file():
+                try:
+                    examples_content = examples_md.read_text(
+                        encoding="utf-8-sig"
+                    ).strip()
+                except OSError as exc:
+                    return (
+                        f"Error: Failed to read examples.md for skill "
+                        f"'{skill_name}': {exc}"
+                    )
+                parts.extend([
+                    "",
+                    "",
+                    "## examples.md (Usage Examples)",
+                    "",
+                    examples_content,
+                ])
+
+        scripts_dir = skill_dir / "scripts"
+        if scripts_dir.is_dir():
+            try:
+                scripts = sorted(
+                    entry.name
+                    for entry in scripts_dir.iterdir()
+                    if entry.is_file() and not entry.name.startswith(".")
+                )
+            except OSError as exc:
+                return f"Error: Failed to list scripts for skill '{skill_name}': {exc}"
+            if scripts:
+                parts.extend([
+                    "",
+                    "",
+                    "## Available Scripts",
+                    "",
+                    f"Scripts directory: {scripts_dir}",
+                    "",
+                ])
+                parts.extend(f"  - {script}" for script in scripts)
+                parts.extend([
+                    "",
+                    "Use run_skill_script(skill_name, script_name, args) to execute.",
+                ])
+        return "\n".join(parts)
+
+    def list_skills(self) -> List[Dict[str, str]]:
+        """列出 ~/.paw/skills 下可加载的技能摘要。
+
+        每项包含 name（frontmatter 名称）、description、skill_name（目录名，
+        即 load_skill/run_skill_script 接受的标识）与 path。
+        """
+        skills_dir = _skills_root()
+        if not skills_dir.is_dir():
+            return []
+        try:
+            entries = sorted(skills_dir.iterdir(), key=lambda entry: entry.name)
+        except OSError as exc:
+            print(f"[skills] 无法读取技能目录 '{skills_dir}': {exc}", file=sys.stderr)
+            return []
+        summaries: List[Dict[str, str]] = []
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            skill_dir, error = self._resolve_skill_dir(entry.name)
+            if error:
+                print(
+                    f"[skills] 跳过无法加载的 Skill '{entry.name}': {error}",
+                    file=sys.stderr,
+                )
+                continue
+            skill_md = skill_dir / "SKILL.md"
+            if not skill_md.is_file():
+                continue
+            try:
+                content = skill_md.read_text(encoding="utf-8-sig")
+                metadata, _ = _parse_skill_frontmatter(content)
+            except (OSError, ValueError) as exc:
+                print(
+                    f"[skills] 跳过无法读取的 Skill '{entry.name}': {exc}",
+                    file=sys.stderr,
+                )
+                continue
+            name = metadata.get("name") or entry.name
+            description = metadata.get("description") or "No description"
+            summaries.append({
+                "name": str(name),
+                "description": str(description),
+                "skill_name": entry.name,
+                "path": str(skill_dir),
+            })
+        return summaries
+
+    def get_skills_prompt(self) -> str:
+        """生成可直接追加到系统提示词的技能摘要；没有技能时返回空字符串。"""
+        skills = self.list_skills()
+        if not skills:
+            return ""
+        lines = [
+            "# Available Skills",
+            "",
+            'Use load_skill(skill_name="...") to read a skill\'s full instructions '
+            "before working on a task that matches its purpose.",
+            "",
+        ]
+        for skill in skills:
+            label = skill["skill_name"]
+            if skill["name"] != label:
+                label = f"{label}（{skill['name']}）"
+            lines.append(f"- {label}: {skill['description']}")
+        return "\n".join(lines)
+
+    def run_skill_script(
+        self, skill_name: str, script_name: str, args: str = ""
+    ) -> str:
+        """执行 Skill scripts/ 目录下的脚本，工作目录为 Skill 根目录。
+
+        支持 .py、.sh、.bat、.ps1、.js；args 按空白分割为参数列表。
+        """
+        if not isinstance(args, str):
+            return "Error: args must be a string"
+        skill_dir, error = self._resolve_skill_dir(skill_name)
+        if error:
+            return error
+        script_path, error = self._resolve_script_path(skill_dir, script_name)
+        if error:
+            return error
+
+        extension = script_path.suffix.lower()
+        if extension == ".py":
+            interpreter = sys.executable
+            command = [interpreter, str(script_path)]
+        else:
+            candidates = _SKILL_SCRIPT_INTERPRETERS[extension]
+            interpreter = _find_executable(candidates)
+            if not interpreter:
+                return (
+                    f"Error: Interpreter not found for '{extension}' scripts "
+                    f"(tried: {', '.join(candidates)})."
+                )
+            if extension == ".ps1":
+                command = [
+                    interpreter,
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-File",
+                    str(script_path),
+                ]
+            elif extension == ".bat":
+                command = [interpreter, "/c", str(script_path)]
+            else:
+                command = [interpreter, str(script_path)]
+        if args.strip():
+            command.extend(args.strip().split())
+
+        try:
+            result = subprocess.run(
+                command,
+                cwd=str(skill_dir),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=self.script_timeout,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except subprocess.TimeoutExpired:
+            return f"Error: Script execution timed out (limit: {self.script_timeout}s)"
+        except FileNotFoundError as exc:
+            return f"Error: Interpreter not found. {exc}"
+        except Exception as exc:
+            return f"Error: Failed to execute script: {exc}"
+
+        stdout = result.stdout or ""
+        stderr = result.stderr or ""
+        if result.returncode != 0:
+            sections = [
+                f"Error: Script '{script_name}' exited with code {result.returncode}"
+            ]
+            if stdout:
+                sections.append(f"STDOUT:\n{stdout}")
+            if stderr:
+                sections.append(f"STDERR:\n{stderr}")
+            return "\n".join(sections)
+
+        sections = []
+        if stdout:
+            sections.append(f"STDOUT:\n{stdout}")
+        if stderr:
+            sections.append(f"STDERR:\n{stderr}")
+        if not sections:
+            return "Script executed successfully (no output)"
+        return "\n".join(sections)
+
     def close(self):
         """关闭共享终端，释放其线程与进程资源。可重复调用。"""
         self.async_shell.close()

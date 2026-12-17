@@ -372,6 +372,62 @@ SCHEMA_GET_PLAN = {
 }
 
 # ============================================================
+# Skill 工具 Schema
+# ============================================================
+
+SCHEMA_LOAD_SKILL = {
+    "type": "function",
+    "function": {
+        "name": "load_skill",
+        "description": "Load a specialized skill by reading its SKILL.md file. Compatible with Claude Code skills format. Automatically includes reference.md (detailed docs) and examples.md (usage examples) if they exist. Lists available scripts in the scripts/ directory. Use this when you need domain-specific expertise that isn't in your base knowledge.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "skill_name": {
+                    "type": "string",
+                    "description": "Name of the skill to load. Skills are located in ~/.paw/skills/<skill_name>/"
+                },
+                "include_reference": {
+                    "type": "boolean",
+                    "description": "Whether to include reference.md content (default: true)"
+                },
+                "include_examples": {
+                    "type": "boolean",
+                    "description": "Whether to include examples.md content (default: true)"
+                }
+            },
+            "required": ["skill_name"]
+        }
+    }
+}
+
+SCHEMA_RUN_SKILL_SCRIPT = {
+    "type": "function",
+    "function": {
+        "name": "run_skill_script",
+        "description": "Execute a script from a skill's scripts/ directory. Supports .py, .sh, .bat, .ps1, and .js scripts. Scripts run with the skill directory as the working directory.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "skill_name": {
+                    "type": "string",
+                    "description": "Name of the skill containing the script (directory name under ~/.paw/skills/)"
+                },
+                "script_name": {
+                    "type": "string",
+                    "description": "Script filename located in the skill's scripts/ directory (e.g., 'helper.py', 'process.sh')"
+                },
+                "args": {
+                    "type": "string",
+                    "description": "Whitespace-separated command line arguments to pass to the script (optional)"
+                }
+            },
+            "required": ["skill_name", "script_name"]
+        }
+    }
+}
+
+# ============================================================
 # Web 工具 Schema
 # ============================================================
 
@@ -570,6 +626,24 @@ def register_all_tools(tools_instance):
         handler=tools_instance.get_plan,
         max_call_pairs=1,  # 只保留最近一次查询
         category="utility"
+    )
+
+    # === Skill 工具 ===
+
+    register_tool(
+        name="load_skill",
+        schema=SCHEMA_LOAD_SKILL,
+        handler=tools_instance.load_skill,
+        max_call_pairs=1,  # 只保留最近一次加载
+        category="skill"
+    )
+
+    register_tool(
+        name="run_skill_script",
+        schema=SCHEMA_RUN_SKILL_SCRIPT,
+        handler=tools_instance.run_skill_script,
+        max_call_pairs=3,  # 保留最近3次调用
+        category="skill"
     )
 
 
@@ -866,6 +940,9 @@ MAIN_TOOL_NAMES = [
     # TODO-list 工具
     "update_plan",
     "get_plan",
+    # Skill 工具
+    "load_skill",
+    "run_skill_script",
 ]
 
 
@@ -915,4 +992,7 @@ TOOLS_SCHEMA = [
     # TODO-list 工具
     SCHEMA_UPDATE_PLAN,
     SCHEMA_GET_PLAN,
+    # Skill 工具
+    SCHEMA_LOAD_SKILL,
+    SCHEMA_RUN_SKILL_SCRIPT,
 ]
