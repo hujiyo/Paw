@@ -1489,7 +1489,7 @@ class Paw:
                     continue
                 
                 context_parts = user_input.split()
-                if context_parts and context_parts[0] in ('/context', '/ctx'):
+                if context_parts and context_parts[0] == '/context':
                     if len(context_parts) == 1:
                         self._show_context_usage()
                     elif context_parts[1:] == ['auto-edit']:
@@ -1498,7 +1498,7 @@ class Paw:
                         self._show_context_stats()
                     else:
                         self.ui.print_dim(
-                            "用法: /context | /context auto-edit | /context stats（/ctx 同义）"
+                            "用法: /context | /context auto-edit | /context stats"
                         )
                     continue
 

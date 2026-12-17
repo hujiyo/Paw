@@ -724,9 +724,8 @@ class CliHarnessE2ETests(unittest.TestCase):
         with FakeLLMServer(turns) as server:
             proc, out, err = self.run_cli(
                 server,
-                "/context\n/ctx\n/context stats\n/ctx stats\n"
-                "/context auto-edit\n/ctx auto-edit\n"
-                "/context stats\n/ctx stats\n/exit\n",
+                "/context\n/context stats\n/context auto-edit\n"
+                "/context auto-edit\n/context stats\n/exit\n",
             )
 
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
