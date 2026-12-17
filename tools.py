@@ -28,16 +28,34 @@ class BaseTools:
         if not sandbox_dir:
             raise ValueError("sandbox_dir 是必需参数，请指定工作目录")
         
-        self.sandbox_dir = Path(sandbox_dir).resolve()
+        self._sandbox_dir = Path(sandbox_dir).resolve()
         
         # 确保沙盒目录存在
-        self.sandbox_dir.mkdir(parents=True, exist_ok=True)
+        self._sandbox_dir.mkdir(parents=True, exist_ok=True)
         
         self.script_timeout = 30  # 默认脚本执行超时时间（秒）
         
         # 创建共享异步终端管理器，传递终端配置
         terminal_config = config.get('terminal', {}) if config else {}
-        self.async_shell = ThreadedTerminal(self.sandbox_dir, terminal_config)
+        # 终端启动时通过 getter 读取当前沙盒目录，目录切换后不会沿用旧目录
+        self.async_shell = ThreadedTerminal(lambda: self._sandbox_dir, terminal_config)
+
+    @property
+    def sandbox_dir(self) -> Path:
+        """当前沙盒目录。"""
+        return self._sandbox_dir
+
+    @sandbox_dir.setter
+    def sandbox_dir(self, value) -> None:
+        """切换沙盒目录；已有 shell 的工作目录在启动时固定，因此先关闭旧终端。"""
+        if not value:
+            raise ValueError("sandbox_dir 是必需参数，请指定工作目录")
+        new_dir = Path(value).resolve()
+        new_dir.mkdir(parents=True, exist_ok=True)
+        if new_dir == self._sandbox_dir:
+            return
+        self.async_shell.close()
+        self._sandbox_dir = new_dir
     
     def _get_desktop_path(self) -> Path:
         """获取真实的桌面路径（使用环境变量）"""
@@ -667,13 +685,14 @@ class BaseTools:
             # 如果路径试图逃出沙盒（如使用 ../..），强制返回沙盒根目录
             return self.sandbox_dir
     
+    def close(self):
+        """关闭共享终端，释放其线程与进程资源。可重复调用。"""
+        self.async_shell.close()
+
     def cleanup(self):
-        """清理沙盒目录"""
-        try:
-            # 安全起见，默认不自动删除工作目录（桌面）。仅清理临时脚本已在 run_script 内完成。
-            print(f"跳过自动清理工作目录: {self.sandbox_dir}")
-        except Exception as e:
-            print(f"清理操作提示失败: {e}")
+        """清理工具资源：关闭终端，但不删除用户工作目录。"""
+        self.close()
+        print(f"跳过自动清理工作目录: {self.sandbox_dir}")
 
 
 # 工具函数的简化接口
