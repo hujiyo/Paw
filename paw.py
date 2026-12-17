@@ -1477,14 +1477,6 @@ class Paw:
                     await self._enter_edit_mode()
                     continue
                 
-                if user_input == '/save':
-                    meta = self._persist_session()
-                    if meta:
-                        self.ui.print_dim(f"[会话] 已保存 {meta['session_id']}: {meta['title']}")
-                    else:
-                        self.ui.print_dim("[会话] 没有可保存的对话内容")
-                    continue
-
                 if user_input == '/compact' or user_input.startswith('/compact '):
                     parts = user_input.split(maxsplit=1)
                     instructions = parts[1].strip() if len(parts) > 1 else None

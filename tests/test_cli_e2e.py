@@ -132,13 +132,12 @@ class CliHarnessE2ETests(unittest.TestCase):
             {"reasoning": "整理文件内容", "content": "文件里是: hello from note"},
         ]
         with FakeLLMServer(turns) as server:
-            proc, out, err = self.run_cli(server, "请读一下 note.txt\n/sessions\n/save\n/exit\n")
+            proc, out, err = self.run_cli(server, "请读一下 note.txt\n/sessions\n/exit\n")
 
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
             self.assertIn("思考: 先读文件", out)
             self.assertIn("read_file", out)
             self.assertIn("文件里是: hello from note", out)
-            self.assertIn("[会话] 已保存", out)
             self.assertEqual(len(server.requests), 2)
 
             first = server.requests[0]
@@ -312,7 +311,7 @@ class CliHarnessE2ETests(unittest.TestCase):
         with FakeLLMServer(turns) as second_server:
             proc, out, err = self.run_cli(
                 second_server,
-                "/rename 重命名会话\nsecond question\n/mode coding\n/mode\n/status\n/sessions\n/save\n/exit\n",
+                "/rename 重命名会话\nsecond question\n/mode coding\n/mode\n/status\n/sessions\n/exit\n",
                 args=("--resume",),
                 modes=modes,
             )
