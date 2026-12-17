@@ -35,7 +35,7 @@ from tool_definitions import TOOLS_SCHEMA, register_all_tools, register_web_tool
 from web_tools import WebTools
 from tool_registry import ToolRegistry
 from prompts import SystemPrompts, UIPrompts, ToolPrompts
-from ui import UI
+from ui import UI, ThinkingIndicator
 from branch_executor import AutoContextManager
 from call import LLMClient, LLMConfig
 from compaction import CompactionError, summarize_conversation
@@ -127,7 +127,7 @@ class Paw:
         self.api_temperature = float(api_config.get('temperature', 0.7))
         self.api_max_tokens = int(api_config.get('max_tokens', 32768))
         self.api_extra_body = api_config.get('extra_body') or {}
-        self.show_reasoning = bool(api_config.get('show_reasoning', True))
+        self.show_reasoning = bool(api_config.get('show_reasoning', False))
         self.effort_settings = build_effort_settings(api_config.get('effort'))
         self.tool_timeout = float((config.get('tool_execution') or {}).get('timeout', 30.0))
         
@@ -913,68 +913,82 @@ class Paw:
             }
         """
         # 用于跟踪流式输出的实际内容与控制换行
-        has_content = [False]
-        last_chunk = ['']
-        accumulated = ['']
-        reasoning_started = [False]
-        content_started = [False]
+        has_content = False
+        last_chunk = ''
+        accumulated = ''
+        reasoning_printed = False
+        content_started = False
+        indicator = None if self.show_reasoning else ThinkingIndicator(self.ui)
 
         def on_reasoning(text: str):
             """流式推理回调：只展示，不写入会话上下文。"""
-            if not self.show_reasoning or not text:
+            nonlocal reasoning_printed
+            if not text:
                 return
-            if not reasoning_started[0]:
-                reasoning_started[0] = True
+            if indicator is not None:
+                indicator.start()
+                return
+            if not reasoning_printed:
+                reasoning_printed = True
                 self.ui.print_reasoning("\n思考: " + text, end='', flush=True)
             else:
                 self.ui.print_reasoning(text, end='', flush=True)
 
         def on_content(text: str):
             """流式内容回调"""
-            if reasoning_started[0] and not content_started[0]:
+            nonlocal has_content, last_chunk, accumulated, content_started
+            if indicator is not None:
+                indicator.stop()
+            if reasoning_printed and not content_started:
                 print()
-            content_started[0] = True
-            if not has_content[0]:
-                has_content[0] = True
-            last_chunk[0] = text
-            accumulated[0] += text
+            content_started = True
+            if not has_content:
+                has_content = True
+            last_chunk = text
+            accumulated += text
             self.ui.print_assistant(text, end='', flush=True)
         
         # 使用统一的 LLM 客户端（传入当前 model，因为可能在运行时选择）
         try:
-            response = await self.llm.chat(
-                messages,
-                model=self.model,
-                tools=TOOLS_SCHEMA,
-                tool_choice="auto",
-                temperature=self.api_temperature,
-                max_tokens=self.api_max_tokens,
-                effort=self._current_effort_value(),
-                stream=True,
-                on_content=on_content,
-                on_reasoning=on_reasoning,
-            )
-        except (KeyboardInterrupt, asyncio.CancelledError):
-            task = asyncio.current_task()
-            if task is not None and hasattr(task, "uncancel"):
-                while task.cancelling():
-                    task.uncancel()
-            if reasoning_started[0] and not content_started[0]:
-                print()
-            if has_content[0] and last_chunk[0] and not last_chunk[0].endswith('\n'):
-                print()
-            self.ui.print_dim("[已停止]")
-            return {
-                "role": "assistant",
-                "content": accumulated[0] or None,
-                "tool_calls": [],
-                "finish_reason": "stopped",
-            }
+            try:
+                response = await self.llm.chat(
+                    messages,
+                    model=self.model,
+                    tools=TOOLS_SCHEMA,
+                    tool_choice="auto",
+                    temperature=self.api_temperature,
+                    max_tokens=self.api_max_tokens,
+                    effort=self._current_effort_value(),
+                    stream=True,
+                    on_content=on_content,
+                    on_reasoning=on_reasoning,
+                )
+            except (KeyboardInterrupt, asyncio.CancelledError):
+                task = asyncio.current_task()
+                if task is not None and hasattr(task, "uncancel"):
+                    while task.cancelling():
+                        task.uncancel()
+                if indicator is not None:
+                    await indicator.aclose()
+                if reasoning_printed and not content_started:
+                    print()
+                if has_content and last_chunk and not last_chunk.endswith('\n'):
+                    print()
+                self.ui.print_dim("[已停止]")
+                return {
+                    "role": "assistant",
+                    "content": accumulated or None,
+                    "tool_calls": [],
+                    "finish_reason": "stopped",
+                }
+        finally:
+            if indicator is not None:
+                await indicator.aclose()
         
         # 处理换行（只有当最后一行不是换行符时才打印换行）
-        if reasoning_started[0] and not content_started[0]:
+        if reasoning_printed and not content_started:
             print()
-        if has_content[0] and last_chunk[0] and not last_chunk[0].endswith('\n'):
+        if has_content and last_chunk and not last_chunk.endswith('\n'):
             print()
         
         # 错误处理

@@ -33,7 +33,8 @@ def system_text(request) -> str:
 
 
 def make_config(
-    server: FakeLLMServer, *, key_env="PAW_E2E_KEY", modes=None, effort=None
+    server: FakeLLMServer, *, key_env="PAW_E2E_KEY", modes=None, effort=None,
+    show_reasoning=None,
 ) -> dict:
     config = {
         "identity": {"name": "Paw", "username": "e2e", "honey": "tester"},
@@ -45,7 +46,6 @@ def make_config(
             "style": "openai",
             "temperature": 0.2,
             "max_tokens": 321,
-            "show_reasoning": True,
             "extra_body": {},
         },
         "terminal": {"shell": "powershell", "encoding": "utf-8"},
@@ -57,6 +57,8 @@ def make_config(
         config["modes"] = modes
     if effort is not None:
         config["api"]["effort"] = effort
+    if show_reasoning is not None:
+        config["api"]["show_reasoning"] = show_reasoning
     return config
 
 
@@ -74,10 +76,13 @@ class CliHarnessE2ETests(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_cli(self, server, stdin, *, args=(), key="test-key-123",
-                key_env="PAW_E2E_KEY", modes=None, effort=None):
+                key_env="PAW_E2E_KEY", modes=None, effort=None, show_reasoning=None):
         self.config_path.write_text(
             yaml.safe_dump(
-                make_config(server, key_env=key_env, modes=modes, effort=effort),
+                make_config(
+                    server, key_env=key_env, modes=modes, effort=effort,
+                    show_reasoning=show_reasoning,
+                ),
                 allow_unicode=True,
                 sort_keys=False,
             ),
@@ -136,7 +141,9 @@ class CliHarnessE2ETests(unittest.TestCase):
             {"reasoning": "整理文件内容", "content": "文件里是: hello from note"},
         ]
         with FakeLLMServer(turns) as server:
-            proc, out, err = self.run_cli(server, "请读一下 note.txt\n/sessions\n/exit\n")
+            proc, out, err = self.run_cli(
+                server, "请读一下 note.txt\n/sessions\n/exit\n", show_reasoning=True
+            )
 
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
             self.assertIn("思考: 先读文件", out)
@@ -172,6 +179,19 @@ class CliHarnessE2ETests(unittest.TestCase):
         self.assertIn(ChunkType.TOOL_RESULT.value, types)
         self.assertIn(ChunkType.ASSISTANT.value, types)
         self.assertTrue(any("hello from note" in c["content"] for c in record.chunks if c["type"] == "tool_result"))
+
+    def test_default_hides_reasoning_and_collapses_thinking(self):
+        turns = [{"reasoning": "这段思考不该出现在终端", "content": "显示正文"}]
+        with FakeLLMServer(turns) as server:
+            proc, out, err = self.run_cli(server, "你好\n/exit\n")
+
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertNotIn("这段思考不该出现在终端", out)
+            self.assertNotIn("思考:", out)
+            self.assertIn("Thinking…", out)
+            self.assertIn("Thought for", out)
+            self.assertIn("显示正文", out)
+            self.assertLess(out.index("Thought for"), out.index("显示正文"))
 
     def test_time_context_is_appended_outside_system_prompt(self):
         with FakeLLMServer(

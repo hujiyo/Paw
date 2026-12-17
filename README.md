@@ -27,7 +27,7 @@ api:
   style: auto
   temperature: 0.7
   max_tokens: 32768
-  show_reasoning: true
+  show_reasoning: false
   extra_body: {}
   effort:
     default: high
@@ -73,7 +73,9 @@ api:
 - `default` 可选，必须是 `levels` 里的档位名。省略 `default` 时，未切换档位的新会话不发送强度参数；整个 `api.effort` 不配置时也不发送，`/effort` 会提示尚未配置。
 - OpenAI / Azure 协议把档位值放入请求体的 `reasoning_effort`，Anthropic 协议放入 `output_config.effort`。档位值会覆盖 `extra_body` 里的同名字段；如果接口还有优先级更高的思考开关（例如 DeepSeek 的 `thinking.type`），不要同时在 `extra_body` 里设置它，否则 `/effort` 可能不生效。
 - 档位只作用于主对话请求（包括同一轮里的工具调用），不影响压缩摘要、网页摘要和上下文分支等辅助请求。
-- 档位和 `api.max_tokens` 相互独立：思考 token 也计入输出上限，高强度档位可能需要同时调大 `max_tokens`。`show_reasoning` 只控制思考内容是否显示，和档位无关。
+- 档位和 `api.max_tokens` 相互独立：思考 token 也计入输出上限，高强度档位可能需要同时调大 `max_tokens`。`show_reasoning` 只影响思考在终端里的展示方式，和档位无关。
+
+默认只在单行显示思考状态：思考期间星标旋转并显示 `Thinking…`，结束后收起为 `✻ Thought for 2s`，不显示思考正文。把 `api.show_reasoning` 设为 `true` 才会逐字显示思考内容；该开关只影响终端显示，不改变请求参数或模型实际进行的思考。
 
 `/effort` 查看当前档位、来源和可选档位；`/effort <档位名>` 切换当前会话使用的档位；`/effort auto` 清除会话选择，回到配置默认值（没有默认值时即接口默认）。切换自动随会话保存，恢复会话时沿用；`/new` 和 `/clear` 开始的新会话使用配置默认值。如果会话保存的档位已从当前配置中删除，恢复时会提示，并改用配置默认值或接口默认值。
 

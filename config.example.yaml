@@ -16,7 +16,8 @@ api:
   style: auto
   temperature: 0.7
   max_tokens: 32768
-  show_reasoning: true
+  # 默认只显示 thinking 状态并在结束后收起为 Thought for N 秒；设为 true 才显示思考正文
+  show_reasoning: false
   # 厂商私有请求字段，原样并入请求体
   extra_body: {}
   # 思考强度档位：键是 /effort 使用的档位名，值是发给接口的原始取值。

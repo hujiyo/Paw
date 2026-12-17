@@ -5,10 +5,12 @@ UI系统 - Claude Code 风格重构版
 极简、清晰、现代
 """
 
+import asyncio
 import os
 import sys
 import re
 import shutil
+import time
 import unicodedata
 from datetime import datetime
 from typing import Optional, Dict, List, Any
@@ -41,6 +43,63 @@ def _format_token_count(value: int) -> str:
     if value >= 1000:
         return f"{value / 1000:.1f}".rstrip("0").rstrip(".") + "k"
     return str(value)
+
+
+THINKING_FRAMES = ("·", "✢", "✳", "✶", "✻", "✽")
+
+
+def _format_thinking_duration(seconds: float) -> str:
+    total = max(1, int(round(max(0.0, seconds))))
+    minutes, secs = divmod(total, 60)
+    if minutes == 0:
+        return f"{secs}s"
+    if minutes < 60:
+        return f"{minutes}m {secs}s" if secs else f"{minutes}m"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes}m"
+
+
+class ThinkingIndicator:
+    """单行收起的思考状态：流式时旋转星标，结束后显示耗时。"""
+
+    def __init__(self, ui: "UI", interval: float = 0.12):
+        self.ui = ui
+        self.interval = interval
+        self._task = None
+        self._started_at = None
+        self._frame = 0
+
+    def start(self) -> None:
+        if self._task is not None:
+            return
+        self._started_at = time.monotonic()
+        self.ui.show_thinking(THINKING_FRAMES[self._frame])
+        self._task = asyncio.create_task(self._animate())
+
+    async def _animate(self) -> None:
+        while True:
+            await asyncio.sleep(self.interval)
+            self._frame = (self._frame + 1) % len(THINKING_FRAMES)
+            self.ui.show_thinking(THINKING_FRAMES[self._frame])
+
+    def stop(self) -> None:
+        if self._started_at is None:
+            return
+        elapsed = time.monotonic() - self._started_at
+        self._started_at = None
+        if self._task is not None:
+            self._task.cancel()
+        self.ui.finish_thinking(elapsed)
+
+    async def aclose(self) -> None:
+        self.stop()
+        task = self._task
+        self._task = None
+        if task is not None:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 
 class UI:
@@ -552,6 +611,21 @@ class UI:
     def print_reasoning(self, text: str, end: str = '', flush: bool = False):
         """打印模型推理过程（仅展示，不写入会话历史）"""
         print(f"{self.COLORS['dim']}{text}{Style.RESET_ALL}", end=end, flush=flush)
+
+    def show_thinking(self, glyph: str):
+        """在单行内刷新思考中的星标，不显示思考正文。"""
+        sys.stdout.write(
+            f"\033[2K\r{self.COLORS['dim_text']}{glyph} Thinking…{Style.RESET_ALL}"
+        )
+        sys.stdout.flush()
+
+    def finish_thinking(self, elapsed: float):
+        """把思考动画收起为带耗时的完成行。"""
+        duration = _format_thinking_duration(elapsed)
+        sys.stdout.write(
+            f"\033[2K\r{self.COLORS['dim_text']}✻ Thought for {duration}{Style.RESET_ALL}\n"
+        )
+        sys.stdout.flush()
 
     # ==================== 对话历史重渲染 ====================
     
