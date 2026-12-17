@@ -310,7 +310,17 @@ class Paw:
             self.workspace_dir = workspace
             self.workspace_name = workspace.name
             self.tools.sandbox_dir = workspace
-        self.system_prompt = self._create_system_prompt()
+        restored_system = [
+            chunk.content
+            for chunk in self.chunk_manager.chunks
+            if chunk.chunk_type == ChunkType.SYSTEM
+        ]
+        if restored_system:
+            # 恢复会话沿用快照里的系统提示词，保持模型可见前缀与保存前一致；
+            # 只有缺少系统提示词的旧快照才在这里生成。
+            self.system_prompt = restored_system[-1]
+        else:
+            self.system_prompt = self._create_system_prompt()
         if self.context_manager is not None:
             self.context_manager.branch_manager.main_chunk_manager = self.chunk_manager
             self.context_manager.executor_config.model = self.model

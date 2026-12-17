@@ -154,6 +154,68 @@ class CliHarnessE2ETests(unittest.TestCase):
         self.assertIn(ChunkType.ASSISTANT.value, types)
         self.assertTrue(any("hello from note" in c["content"] for c in record.chunks if c["type"] == "tool_result"))
 
+    def test_resume_preserves_saved_context_verbatim(self):
+        (self.work / "note.txt").write_text("hello from note", encoding="utf-8")
+        turns = [
+            {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "call_read_1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": '{"file_path":"note.txt"}',
+                        },
+                    }
+                ],
+            },
+            {"content": "文件里是: hello from note"},
+        ]
+        with FakeLLMServer(turns) as first_server:
+            proc, out, err = self.run_cli(first_server, "请读一下 note.txt\n/exit\n")
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            last_messages = first_server.requests[-1]["body"]["messages"]
+
+        store = self.session_store()
+        sessions = store.list_sessions()
+        self.assertEqual(len(sessions), 1)
+        session_id = sessions[0]["session_id"]
+        record = store.load(session_id)
+        saved_system = "\n".join(
+            chunk["content"] for chunk in record.chunks if chunk["type"] == "system"
+        )
+        # 用哨兵替代真实提示词，避免测试依赖系统提示词中的实际时间
+        sentinel = saved_system + "\n[恢复测试哨兵]"
+        chunks = record.chunks
+        for chunk in chunks:
+            if chunk["type"] == "system":
+                chunk["content"] = sentinel
+        store.save(chunks, session_id)
+
+        with FakeLLMServer([{"content": "继续的回复"}]) as second_server:
+            proc, out, err = self.run_cli(
+                second_server, "继续\n/exit\n", args=("--resume",)
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            resumed = second_server.requests[0]["body"]["messages"]
+
+        self.assertEqual(resumed[0], {"role": "system", "content": sentinel})
+        saved_history = [
+            message for message in last_messages if message.get("role") != "system"
+        ]
+        self.assertEqual(resumed[1:1 + len(saved_history)], saved_history)
+        self.assertEqual(
+            resumed[1 + len(saved_history)],
+            {"role": "assistant", "content": "文件里是: hello from note"},
+        )
+        self.assertEqual(resumed[-1], {"role": "user", "content": "继续"})
+        tool_messages = [
+            message for message in resumed if message.get("role") == "tool"
+        ]
+        self.assertEqual(len(tool_messages), 1)
+        self.assertIn("hello from note", str(tool_messages[0].get("content", "")))
+
     def test_resume_rename_mode_and_status(self):
         with FakeLLMServer([{"content": "first reply"}]) as first_server:
             proc, out, err = self.run_cli(first_server, "first question\n/exit\n")
