@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import List, Dict, Any, Optional, Literal, Tuple
 from enum import Enum
+import copy
 from colorama import Fore, Style
 
 
@@ -64,6 +65,69 @@ class Chunk:
         # 粗略估算：4个字符约1个token
         self.tokens = len(self.content) // 4
         return self.tokens
+
+
+def _chunk_from_json(item: Any, index: int) -> Chunk:
+    """把一个 to_json() 导出的语块字典还原为 Chunk。
+
+    字段不合法时直接抛出 TypeError / ValueError，不做静默修补。
+    """
+    if not isinstance(item, dict):
+        raise TypeError(f"chunk[{index}] 必须是字典")
+    for field_name in ("type", "content", "timestamp"):
+        if field_name not in item:
+            raise ValueError(f"chunk[{index}] 缺少 {field_name}")
+
+    type_value = item["type"]
+    if not isinstance(type_value, str):
+        raise TypeError(f"chunk[{index}].type 必须是字符串")
+    try:
+        chunk_type = ChunkType(type_value)
+    except ValueError as exc:
+        raise ValueError(
+            f"chunk[{index}].type 不是已知语块类型: {type_value!r}"
+        ) from exc
+
+    content = item["content"]
+    if not isinstance(content, str):
+        raise TypeError(f"chunk[{index}].content 必须是字符串")
+
+    timestamp_value = item["timestamp"]
+    if not isinstance(timestamp_value, str):
+        raise TypeError(f"chunk[{index}].timestamp 必须是 ISO 8601 字符串")
+    try:
+        timestamp = datetime.fromisoformat(timestamp_value)
+    except ValueError as exc:
+        raise ValueError(
+            f"chunk[{index}].timestamp 不是有效的 ISO 8601 时间: {timestamp_value!r}"
+        ) from exc
+
+    metadata_value = item.get("metadata", {})
+    if not isinstance(metadata_value, dict):
+        raise TypeError(f"chunk[{index}].metadata 必须是字典")
+    metadata = copy.deepcopy(metadata_value)
+
+    tokens_value = item.get("tokens")
+    if tokens_value is None:
+        chunk = Chunk(
+            content=content,
+            chunk_type=chunk_type,
+            timestamp=timestamp,
+            metadata=metadata,
+        )
+        chunk.estimate_tokens()
+        return chunk
+    if isinstance(tokens_value, bool) or not isinstance(tokens_value, int):
+        raise TypeError(f"chunk[{index}].tokens 必须是整数")
+    if tokens_value < 0:
+        raise ValueError(f"chunk[{index}].tokens 不能为负数")
+    return Chunk(
+        content=content,
+        chunk_type=chunk_type,
+        timestamp=timestamp,
+        tokens=tokens_value,
+        metadata=metadata,
+    )
 
 
 class ChunkManager:
@@ -689,14 +753,37 @@ class ChunkManager:
         return content
     
     def to_json(self) -> List[Dict[str, Any]]:
-        """导出为JSON格式"""
+        """导出为JSON格式（列表顺序即语块顺序，包含所有语块类型）
+
+        metadata 返回深拷贝，调用方修改导出结果不会影响管理器内部状态。
+        """
         return [
             {
                 "content": chunk.content,
                 "type": chunk.chunk_type.value,
                 "timestamp": chunk.timestamp.isoformat(),
                 "tokens": chunk.tokens,
-                "metadata": chunk.metadata
+                "metadata": copy.deepcopy(chunk.metadata)
             }
             for chunk in self.chunks
-        ]    
+        ]
+
+    @classmethod
+    def from_json(cls, data: List[Dict[str, Any]], max_tokens: int = 64000,
+                  tools_schema: Optional[List[Dict]] = None) -> 'ChunkManager':
+        """从 to_json() 的导出结果恢复 ChunkManager。
+
+        恢复每个 Chunk 的类型、内容、时间戳、tokens、metadata 及顺序，
+        并根据恢复出的语块重新计算 current_tokens / tools_tokens。
+        max_tokens 与 tools_schema 属于运行时配置，由调用方传入。
+        数据不合法时抛出 TypeError / ValueError，不做静默修补。
+        """
+        if not isinstance(data, (list, tuple)):
+            raise TypeError("data 必须是 Chunk 字典列表")
+        manager = cls(max_tokens=max_tokens, tools_schema=tools_schema)
+        manager.chunks = [
+            _chunk_from_json(item, index) for index, item in enumerate(data)
+        ]
+        manager.current_tokens = sum(chunk.tokens for chunk in manager.chunks)
+        manager.tools_tokens = manager._estimate_tools_tokens()
+        return manager
