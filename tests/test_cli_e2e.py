@@ -621,6 +621,32 @@ class CliHarnessE2ETests(unittest.TestCase):
         self.assertFalse(any("first answer" in text for text in contents))
         self.assertTrue(any("retry answer" in text for text in contents))
 
+    def test_clear_and_new_are_equivalent_aliases(self):
+        turns = [
+            {"content": "first answer"},
+            {"content": "second answer"},
+            {"content": "third answer"},
+        ]
+        with FakeLLMServer(turns) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "first question\n/clear\nsecond question\n/new\nthird question\n/exit\n",
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertEqual(out.count("[会话] 已开始新会话"), 2)
+            self.assertNotIn("History cleared", out)
+            self.assertEqual(len(server.requests), 3)
+
+            chats = [request["body"]["messages"] for request in server.requests]
+            self.assertEqual(chats[0][-1]["content"], "first question")
+            self.assertEqual(chats[1][-1]["content"], "second question")
+            self.assertEqual(chats[2][-1]["content"], "third question")
+            self.assertNotIn("first answer", str(chats[1]))
+            self.assertNotIn("second answer", str(chats[2]))
+
+        store = self.session_store()
+        self.assertEqual(len(store.list_sessions()), 3)
+
     def test_missing_key_env_fails_without_calling_gateway(self):
         with FakeLLMServer([{"content": "should not be called"}]) as server:
             proc, out, err = self.run_cli(
@@ -699,8 +725,9 @@ class CliHarnessE2ETests(unittest.TestCase):
         with FakeLLMServer(turns) as server:
             proc, out, err = self.run_cli(
                 server,
-                "/context\n/context stats\n/context auto-edit\n"
-                "/ctx auto-edit\n/context stats\n/exit\n",
+                "/context\n/ctx\n/context stats\n/ctx stats\n"
+                "/context auto-edit\n/ctx auto-edit\n"
+                "/context stats\n/ctx stats\n/exit\n",
             )
 
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")

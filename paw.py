@@ -1438,17 +1438,7 @@ class Paw:
                         user_input = "[系统提示:继续]"
                 
                 # 特殊命令
-                if user_input == '/clear':
-                    self._start_new_session(save_current=True)
-                    status_msg = UIPrompts.get_status_messages()["history_cleared"]
-                    self.ui.refresh_conversation_history(
-                        self.chunk_manager.chunks,
-                        self.model,
-                    )
-                    self.ui.print_dim(status_msg)
-                    continue
-
-                if user_input == '/new':
+                if user_input in ('/clear', '/new'):
                     self._start_new_session(save_current=True)
                     self.ui.refresh_conversation_history(
                         self.chunk_manager.chunks,
