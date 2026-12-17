@@ -51,6 +51,8 @@ class ChatRequest:
     max_tokens: int = 4096
     stream: bool = True
     timeout: float = DEFAULT_TIMEOUT
+    # 已解析出的思考强度原始取值；由各协议适配器放进对应字段
+    effort: Optional[str] = None
     # 附加在请求顶层的厂商私有字段，由配置或单次调用提供
     extra_body: Dict[str, Any] = field(default_factory=dict)
 

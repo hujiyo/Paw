@@ -40,6 +40,7 @@ from branch_executor import AutoContextManager
 from call import LLMClient, LLMConfig
 from compaction import CompactionError, summarize_conversation
 from config_utils import resolve_api_key
+from effort_config import AUTO_EFFORT, build_effort_settings
 from mode_prompts import DEFAULT_MODE, build_mode_registry
 from session_store import EmptySessionError, SessionStore, has_valid_user_message
 from tool_runtime import run_tool
@@ -127,6 +128,7 @@ class Paw:
         self.api_max_tokens = int(api_config.get('max_tokens', 8192))
         self.api_extra_body = api_config.get('extra_body') or {}
         self.show_reasoning = bool(api_config.get('show_reasoning', True))
+        self.effort_settings = build_effort_settings(api_config.get('effort'))
         self.tool_timeout = float((config.get('tool_execution') or {}).get('timeout', 30.0))
         
         # LLM 客户端（统一的 API 调用）
@@ -159,6 +161,7 @@ class Paw:
         self.session_id = str(uuid.uuid4())[:8]
         self.current_session_id: Optional[str] = None
         self.current_mode: str = DEFAULT_MODE
+        self.current_effort: Optional[str] = None
         self.session_store = SessionStore()
         self._startup_resume = None
         self._turn_active = False
@@ -197,6 +200,7 @@ class Paw:
             workspace_dir=str(self.workspace_dir),
             model=self.model,
             mode=self.current_mode,
+            effort=self.current_effort,
         )
 
     def _ensure_session_id(self) -> str:
@@ -217,6 +221,7 @@ class Paw:
                 workspace_dir=str(self.workspace_dir),
                 model=self.model,
                 mode=self.current_mode,
+                effort=self.current_effort,
                 allow_empty=allow_empty,
             )
         except EmptySessionError:
@@ -240,6 +245,7 @@ class Paw:
         if getattr(self, "tools", None) is not None:
             self.tools.reset_session_state()
         self.tools._todo_plan = []
+        self.current_effort = None
         self.chunk_manager.clear()
         self.current_session_id = self._new_session_meta()["session_id"]
         self.system_prompt = self._create_system_prompt()
@@ -333,6 +339,7 @@ class Paw:
         self.chunk_manager = restored
         self.current_session_id = record.session_id
         self.current_mode = mode
+        self.current_effort = self._restore_effort_override(record.effort)
         if record.model:
             self.model = record.model
             self.llm.config.model = record.model
@@ -386,13 +393,106 @@ class Paw:
         self.ui.print_dim(f"[模式] 已切换为 {mode_definition.name}")
         return True
 
+    def _current_effort_name(self) -> Optional[str]:
+        if self.current_effort is not None:
+            return self.current_effort
+        return self.effort_settings.default
+
+    def _current_effort_value(self) -> Optional[str]:
+        name = self._current_effort_name()
+        if name is None:
+            return None
+        return self.effort_settings.levels[name]
+
+    def _restore_effort_override(self, saved_effort: Any) -> Optional[str]:
+        """恢复会话保存的档位；已从配置删除时提示并改用当前默认值。"""
+        if saved_effort is None:
+            return None
+        if isinstance(saved_effort, str) and saved_effort.strip():
+            try:
+                return self.effort_settings.normalize_name(saved_effort)
+            except ValueError:
+                pass
+        fallback = self.effort_settings.default
+        if fallback is None:
+            target = "接口默认（不发送强度参数）"
+        else:
+            target = f"配置默认档位 {fallback}"
+        self.ui.print_dim(
+            f"[思考强度] 会话保存的档位 {saved_effort} 已不在当前配置中，已改用{target}"
+        )
+        return None
+
+    def _format_effort_choices(self) -> str:
+        return "、".join(
+            f"{name}={value}" for name, value in self.effort_settings.levels.items()
+        )
+
+    def _handle_effort_command(self, user_input: str) -> None:
+        if not self.effort_settings.enabled:
+            self.ui.print_dim(
+                "[思考强度] 未配置档位；请在 config.yaml 的 api.effort 中配置 levels"
+            )
+            return
+        parts = user_input.split()
+        if len(parts) == 1:
+            name = self._current_effort_name()
+            choices = self._format_effort_choices()
+            if name is None:
+                self.ui.print_dim(
+                    f"[思考强度] 当前: 接口默认（不发送强度参数） | 可选: {choices}"
+                )
+            else:
+                source = "当前会话" if self.current_effort is not None else "配置默认"
+                self.ui.print_dim(
+                    f"[思考强度] 当前: {name}（{source}，"
+                    f"发送值 {self.effort_settings.levels[name]}） | 可选: {choices}"
+                )
+            return
+        if len(parts) != 2:
+            self.ui.print_dim("用法: /effort | /effort <档位名> | /effort auto")
+            return
+        value = parts[1]
+        if value.strip().lower() == AUTO_EFFORT:
+            self.current_effort = None
+            self._persist_session()
+            fallback = self.effort_settings.default
+            if fallback is None:
+                self.ui.print_dim(
+                    "[思考强度] 已清除会话档位，使用接口默认（不发送强度参数）"
+                )
+            else:
+                self.ui.print_dim(
+                    f"[思考强度] 已清除会话档位，使用配置默认档位 {fallback}"
+                )
+            return
+        try:
+            name = self.effort_settings.normalize_name(value)
+        except (TypeError, ValueError) as exc:
+            self.ui.print_error(f"[思考强度] {exc}")
+            return
+        self.current_effort = name
+        self._persist_session()
+        self.ui.print_dim(
+            f"[思考强度] 已切换为 {name}（当前会话，"
+            f"发送值 {self.effort_settings.levels[name]}）"
+        )
+
     def _show_status(self) -> None:
         usage = self._get_context_usage()
         self.ui.print_dim(
             f"[状态] 会话: {self.current_session_id or '未开始'} | 工作目录: {self.workspace_dir}"
         )
+        effort_text = ""
+        if self.effort_settings.enabled:
+            effort_name = self._current_effort_name()
+            if effort_name is None:
+                effort_text = " | 思考强度: 接口默认"
+            else:
+                source = "当前会话" if self.current_effort is not None else "配置默认"
+                effort_text = f" | 思考强度: {effort_name}（{source}）"
         self.ui.print_dim(
-            f"[状态] 模型: {self.model} | 模式: {self.current_mode} | "
+            f"[状态] 模型: {self.model} | 模式: {self.current_mode}{effort_text} | "
             f"上下文: {usage.total}/{usage.budget} tokens | "
             f"活动语块: {len(self.chunk_manager.get_active_chunks())}"
         )
@@ -849,6 +949,7 @@ class Paw:
                 tool_choice="auto",
                 temperature=self.api_temperature,
                 max_tokens=self.api_max_tokens,
+                effort=self._current_effort_value(),
                 stream=True,
                 on_content=on_content,
                 on_reasoning=on_reasoning,
@@ -1510,6 +1611,10 @@ class Paw:
                             self.ui.print_dim(f"  {item['name']} — {item['desc']}")
                     else:
                         self._change_mode(parts[1].strip())
+                    continue
+
+                if user_input == '/effort' or user_input.startswith('/effort '):
+                    self._handle_effort_command(user_input)
                     continue
 
                 if user_input == '/sessions':

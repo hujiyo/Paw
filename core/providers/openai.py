@@ -54,6 +54,8 @@ class OpenAIProvider(Provider):
         # 配置里的厂商私有字段先铺底，单次调用的 extra_params 优先
         payload.update(self.extra_body)
         payload.update(request.extra_body or {})
+        if request.effort:
+            payload["reasoning_effort"] = request.effort
         return payload
 
     async def chat(

@@ -210,7 +210,7 @@ class UIPrompts:
         """命令帮助"""
         return (
             "Commands: /help /status /clear /new /sessions /load /delete-session /rename "
-            "/mode /model /chunks /messages /retry /edit "
+            "/mode /model /effort /chunks /messages /retry /edit "
             "/compact /context /context auto-edit /context stats /exit"
         )
     

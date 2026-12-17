@@ -83,6 +83,7 @@ class LLMClient:
         timeout: Optional[float] = None,
         extra_body: Optional[Dict[str, Any]] = None,
         model: Optional[str] = None,
+        effort: Optional[str] = None,
     ) -> ChatResult:
         request = ChatRequest(
             messages=messages,
@@ -92,6 +93,7 @@ class LLMClient:
             max_tokens=self.max_tokens if max_tokens is None else max_tokens,
             stream=self.provider.supports_stream if stream is None else stream,
             timeout=self.timeout if timeout is None else timeout,
+            effort=effort,
             extra_body=dict(extra_body or {}),
         )
         result = await self.provider.chat(

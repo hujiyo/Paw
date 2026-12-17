@@ -94,6 +94,10 @@ class AnthropicProvider(Provider):
         # 配置里的厂商私有字段先铺底，单次调用的 extra_params 优先
         payload.update(self.extra_body)
         payload.update(request.extra_body or {})
+        if request.effort:
+            output_config = dict(payload.get("output_config") or {})
+            output_config["effort"] = request.effort
+            payload["output_config"] = output_config
         return payload
 
     @staticmethod

@@ -31,9 +31,10 @@ DEFAULT_TITLE = "新对话"
 TITLE_MAX_LENGTH = 30
 SYSTEM_USER_PREFIX = "[系统"
 DEFAULT_MODE = "default"
+_UNSET = object()
 
 _META_COLUMNS = (
-    "session_id, title, is_manual_title, workspace_dir, model, mode, "
+    "session_id, title, is_manual_title, workspace_dir, model, mode, effort, "
     "created_at, updated_at, message_count, turn_count"
 )
 
@@ -133,6 +134,7 @@ class Session:
     workspace_dir: str
     model: Optional[str]
     mode: str
+    effort: Optional[str]
     created_at: str
     updated_at: str
     message_count: int
@@ -148,6 +150,7 @@ class Session:
             "workspace_dir": self.workspace_dir,
             "model": self.model,
             "mode": self.mode,
+            "effort": self.effort,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "message_count": self.message_count,
@@ -196,6 +199,7 @@ class SessionStore:
                     workspace_dir TEXT NOT NULL DEFAULT '',
                     model TEXT,
                     mode TEXT NOT NULL DEFAULT 'default',
+                    effort TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     message_count INTEGER NOT NULL DEFAULT 0,
@@ -204,6 +208,11 @@ class SessionStore:
                 )
                 """
             )
+            columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(sessions)")
+            }
+            if "effort" not in columns:
+                conn.execute("ALTER TABLE sessions ADD COLUMN effort TEXT")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_sessions_updated_at "
                 "ON sessions(updated_at DESC)"
@@ -222,6 +231,7 @@ class SessionStore:
             "workspace_dir": row["workspace_dir"],
             "model": row["model"],
             "mode": row["mode"],
+            "effort": row["effort"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "message_count": row["message_count"],
@@ -275,6 +285,7 @@ class SessionStore:
             workspace_dir=row["workspace_dir"],
             model=row["model"],
             mode=row["mode"],
+            effort=row["effort"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             message_count=row["message_count"],
@@ -327,6 +338,7 @@ class SessionStore:
         workspace_dir: Optional[Union[str, Path]] = None,
         model: Optional[str] = None,
         mode: str = DEFAULT_MODE,
+        effort: Optional[str] = None,
     ) -> Dict[str, Any]:
         """生成新会话的元数据，不写数据库；首次 save() 成功时才创建记录。
 
@@ -351,6 +363,7 @@ class SessionStore:
             "workspace_dir": str(workspace_dir) if workspace_dir is not None else "",
             "model": model,
             "mode": mode,
+            "effort": effort,
             "created_at": now,
             "updated_at": now,
             "message_count": 0,
@@ -367,6 +380,7 @@ class SessionStore:
         workspace_dir: Optional[Union[str, Path]] = None,
         model: Optional[str] = None,
         mode: Optional[str] = None,
+        effort: Any = _UNSET,
         created_at: Optional[Union[str, datetime]] = None,
         updated_at: Optional[Union[str, datetime]] = None,
         allow_empty: bool = False,
@@ -380,6 +394,7 @@ class SessionStore:
             title: 手动标题；省略时保留已有手动标题，否则根据语块自动生成。
             is_manual_title: 显式指定是否手动标题；True 时必须提供 title。
             workspace_dir / model / mode: 更新时传 None 保留原值。
+            effort: 思考强度档位名；省略时保留已有值，显式传 None 清除。
             created_at: 仅新建时生效；更新时始终保留原 created_at。
             updated_at: 省略时取当前时间。
             allow_empty: 为 False（默认）时，没有有效用户消息的会话抛
@@ -418,6 +433,10 @@ class SessionStore:
             raise TypeError("model 必须是字符串或 None")
         if mode is not None and not isinstance(mode, str):
             raise TypeError("mode 必须是字符串或 None")
+        if effort is not _UNSET and effort is not None:
+            if not isinstance(effort, str) or not effort.strip():
+                raise ValueError("effort 必须是非空字符串或 None")
+            effort = effort.strip()
 
         now = _now()
         requested_created = _normalize_timestamp(created_at, now)
@@ -431,6 +450,7 @@ class SessionStore:
             if session_id is not None:
                 existing = conn.execute(
                     "SELECT title, is_manual_title, workspace_dir, model, mode, "
+                    "effort, "
                     "created_at FROM sessions WHERE session_id = ?",
                     (session_id,),
                 ).fetchone()
@@ -445,6 +465,7 @@ class SessionStore:
                 stored_workspace = workspace_dir if workspace_dir is not None else ""
                 stored_model = model
                 stored_mode = mode if mode is not None else DEFAULT_MODE
+                stored_effort = None if effort is _UNSET else effort
                 if title is not None:
                     title_value = title
                     manual_value = True if is_manual_title is None else is_manual_title
@@ -455,9 +476,9 @@ class SessionStore:
                     manual_value = False
                 conn.execute(
                     "INSERT INTO sessions (session_id, title, is_manual_title, "
-                    "workspace_dir, model, mode, created_at, updated_at, "
+                    "workspace_dir, model, mode, effort, created_at, updated_at, "
                     "message_count, turn_count, payload_json) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         session_id,
                         title_value,
@@ -465,6 +486,7 @@ class SessionStore:
                         stored_workspace,
                         stored_model,
                         stored_mode,
+                        stored_effort,
                         stored_created,
                         stored_updated,
                         message_count,
@@ -486,6 +508,9 @@ class SessionStore:
                 stored_mode = (
                     mode if mode is not None else existing["mode"]
                 )
+                stored_effort = (
+                    existing["effort"] if effort is _UNSET else effort
+                )
                 if title is not None:
                     title_value = title
                     manual_value = True if is_manual_title is None else is_manual_title
@@ -503,8 +528,8 @@ class SessionStore:
                     manual_value = False
                 conn.execute(
                     "UPDATE sessions SET title = ?, is_manual_title = ?, "
-                    "workspace_dir = ?, model = ?, mode = ?, created_at = ?, "
-                    "updated_at = ?, message_count = ?, turn_count = ?, "
+                    "workspace_dir = ?, model = ?, mode = ?, effort = ?, "
+                    "created_at = ?, updated_at = ?, message_count = ?, turn_count = ?, "
                     "payload_json = ? WHERE session_id = ?",
                     (
                         title_value,
@@ -512,6 +537,7 @@ class SessionStore:
                         stored_workspace,
                         stored_model,
                         stored_mode,
+                        stored_effort,
                         stored_created,
                         stored_updated,
                         message_count,

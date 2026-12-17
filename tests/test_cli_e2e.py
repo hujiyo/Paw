@@ -32,7 +32,9 @@ def system_text(request) -> str:
     )
 
 
-def make_config(server: FakeLLMServer, *, key_env="PAW_E2E_KEY", modes=None) -> dict:
+def make_config(
+    server: FakeLLMServer, *, key_env="PAW_E2E_KEY", modes=None, effort=None
+) -> dict:
     config = {
         "identity": {"name": "Paw", "username": "e2e", "honey": "tester"},
         "api": {
@@ -53,6 +55,8 @@ def make_config(server: FakeLLMServer, *, key_env="PAW_E2E_KEY", modes=None) -> 
     }
     if modes is not None:
         config["modes"] = modes
+    if effort is not None:
+        config["api"]["effort"] = effort
     return config
 
 
@@ -70,10 +74,10 @@ class CliHarnessE2ETests(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_cli(self, server, stdin, *, args=(), key="test-key-123",
-                key_env="PAW_E2E_KEY", modes=None):
+                key_env="PAW_E2E_KEY", modes=None, effort=None):
         self.config_path.write_text(
             yaml.safe_dump(
-                make_config(server, key_env=key_env, modes=modes),
+                make_config(server, key_env=key_env, modes=modes, effort=effort),
                 allow_unicode=True,
                 sort_keys=False,
             ),
@@ -493,6 +497,143 @@ class CliHarnessE2ETests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 1)
             self.assertIn("modes.coding.prompt 不能为空", err)
+            self.assertEqual(server.requests, [])
+
+    def test_effort_command_switches_session_level_and_auto_restores_default(self):
+        effort = {
+            "default": "high",
+            "levels": {"low": "low", "high": "high", "深": "max"},
+        }
+        turns = [
+            {"content": "first reply"},
+            {"content": "compressed handoff summary"},
+            {"content": "second reply"},
+            {"content": "third reply"},
+        ]
+        with FakeLLMServer(turns) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "first question\n"
+                "/effort\n"
+                "/compact\n"
+                "/effort 深\n"
+                "second question\n"
+                "/effort missing\n"
+                "/status\n"
+                "/effort auto\n"
+                "third question\n"
+                "/exit\n",
+                effort=effort,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("当前: high（配置默认，发送值 high）", out)
+            self.assertIn("可选: low=low、high=high、深=max", out)
+            self.assertIn("已切换为 深（当前会话，发送值 max）", out)
+            self.assertIn("未知档位 'missing'", out)
+            self.assertIn("思考强度: 深（当前会话）", out)
+            self.assertIn("已清除会话档位，使用配置默认档位 high", out)
+
+            self.assertEqual(len(server.requests), 4)
+            first, compact, second, third = server.requests
+            self.assertEqual(first["body"]["reasoning_effort"], "high")
+            self.assertNotIn("reasoning_effort", compact["body"])
+            self.assertFalse(compact["body"]["stream"])
+            self.assertEqual(second["body"]["reasoning_effort"], "max")
+            self.assertEqual(third["body"]["reasoning_effort"], "high")
+
+    def test_effort_is_saved_restored_and_new_session_uses_default(self):
+        effort = {"default": "high", "levels": {"low": "low", "high": "high", "max": "max"}}
+        with FakeLLMServer([{"content": "first answer"}]) as first_server:
+            proc, out, err = self.run_cli(
+                first_server,
+                "/effort max\nfirst question\n/exit\n",
+                effort=effort,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertEqual(first_server.requests[0]["body"]["reasoning_effort"], "max")
+
+        store = self.session_store()
+        session_id = store.list_sessions()[0]["session_id"]
+        self.assertEqual(store.load(session_id).effort, "max")
+
+        with FakeLLMServer(
+            [{"content": "resumed answer"}, {"content": "new session answer"}]
+        ) as second_server:
+            proc, out, err = self.run_cli(
+                second_server,
+                "resumed question\n/new\nnew question\n/exit\n",
+                args=("--resume",),
+                effort=effort,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertEqual(len(second_server.requests), 2)
+            self.assertEqual(
+                second_server.requests[0]["body"]["reasoning_effort"], "max"
+            )
+            self.assertEqual(
+                second_server.requests[1]["body"]["reasoning_effort"], "high"
+            )
+
+        self.assertEqual(store.load(session_id).effort, "max")
+        records = [store.load(item["session_id"]) for item in store.list_sessions()]
+        self.assertCountEqual([record.effort for record in records], [None, "max"])
+
+    def test_effort_without_default_sends_nothing_until_selected(self):
+        effort = {"levels": {"low": "low", "deep": "max"}}
+        with FakeLLMServer(
+            [{"content": "first answer"}, {"content": "second answer"}, {"content": "third answer"}]
+        ) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "first question\n/effort\n/effort deep\nsecond question\n"
+                "/effort auto\nthird question\n/exit\n",
+                effort=effort,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("当前: 接口默认（不发送强度参数）", out)
+            self.assertIn("已清除会话档位，使用接口默认（不发送强度参数）", out)
+            self.assertEqual(len(server.requests), 3)
+            self.assertNotIn("reasoning_effort", server.requests[0]["body"])
+            self.assertEqual(server.requests[1]["body"]["reasoning_effort"], "max")
+            self.assertNotIn("reasoning_effort", server.requests[2]["body"])
+
+    def test_resume_removed_effort_level_warns_and_uses_default(self):
+        effort_v1 = {"default": "low", "levels": {"low": "low", "high": "high"}}
+        with FakeLLMServer([{"content": "first answer"}]) as first_server:
+            proc, out, err = self.run_cli(
+                first_server,
+                "/effort high\nfirst question\n/exit\n",
+                effort=effort_v1,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertEqual(first_server.requests[0]["body"]["reasoning_effort"], "high")
+
+        effort_v2 = {"default": "low", "levels": {"low": "low"}}
+        with FakeLLMServer([{"content": "resumed answer"}]) as second_server:
+            proc, out, err = self.run_cli(
+                second_server,
+                "resumed question\n/exit\n",
+                args=("--resume",),
+                effort=effort_v2,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn(
+                "会话保存的档位 high 已不在当前配置中，已改用配置默认档位 low",
+                out,
+            )
+            self.assertEqual(
+                second_server.requests[0]["body"]["reasoning_effort"], "low"
+            )
+
+    def test_invalid_effort_config_fails_before_calling_gateway(self):
+        with FakeLLMServer([]) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "/exit\n",
+                effort={"levels": {"low": "low"}, "default": "missing"},
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("api.effort.default='missing' 不是已配置的档位", err)
             self.assertEqual(server.requests, [])
 
     def test_compact_replaces_model_context_and_persists_summary(self):

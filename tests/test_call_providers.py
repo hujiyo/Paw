@@ -533,6 +533,57 @@ class ProviderFacadeTests(unittest.IsolatedAsyncioTestCase):
             "https://custom.example.test/v1/chat/completions?foo=bar&api-version=2024-10-21",
         )
 
+    async def test_effort_is_placed_in_protocol_specific_fields(self):
+        openai_body = {
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+        }
+        openai_client = LLMClient(LLMConfig(
+            api_url=OPENAI_URL, model="m", api_key=TEST_KEY
+        ))
+        patcher, calls = _capture_post(
+            OpenAIProvider, lambda: FakeResponse(body=openai_body)
+        )
+        with patcher:
+            await openai_client.chat(MESSAGES)
+            await openai_client.chat(
+                MESSAGES, effort="high", extra_body={"reasoning_effort": "low"}
+            )
+
+        self.assertNotIn("reasoning_effort", calls[0]["payload"])
+        self.assertEqual(calls[1]["payload"]["reasoning_effort"], "high")
+
+        azure_client = LLMClient(LLMConfig(
+            api_url=AZURE_URL, model="deploy-1", api_key=TEST_KEY
+        ))
+        patcher, azure_calls = _capture_post(
+            AzureProvider, lambda: FakeResponse(body=openai_body)
+        )
+        with patcher:
+            await azure_client.chat(MESSAGES, effort="max")
+        self.assertEqual(azure_calls[0]["payload"]["reasoning_effort"], "max")
+
+        anthropic_body = {
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 3, "output_tokens": 2},
+        }
+        anthropic_client = LLMClient(LLMConfig(
+            api_url=ANTHROPIC_URL,
+            model="m",
+            api_key=TEST_KEY,
+            extra_body={"output_config": {"format": {"type": "json_schema"}}},
+        ))
+        patcher, anthropic_calls = _capture_post(
+            AnthropicProvider, lambda: FakeResponse(body=anthropic_body)
+        )
+        with patcher:
+            await anthropic_client.chat(MESSAGES, effort="max")
+        self.assertEqual(
+            anthropic_calls[0]["payload"]["output_config"],
+            {"format": {"type": "json_schema"}, "effort": "max"},
+        )
+
     async def test_config_defaults_and_chat_overrides(self):
         body = {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
         client = LLMClient(LLMConfig(

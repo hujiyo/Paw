@@ -119,6 +119,7 @@ class LLMClient:
         on_content: Optional[Callable[[str], None]] = None,
         on_reasoning: Optional[Callable[[str], None]] = None,
         extra_body: Optional[Dict[str, Any]] = None,
+        effort: Optional[str] = None,
     ) -> LLMResponse:
         """发送一次聊天请求。
 
@@ -135,6 +136,7 @@ class LLMClient:
             on_content: 流式文本片段回调。
             on_reasoning: 流式推理内容片段回调。
             extra_body: 单次请求的额外顶层字段，覆盖配置里的同名字段。
+            effort: 思考强度原始取值；由协议适配器放入对应字段，省略时不发送。
 
         Returns:
             LLMResponse: 统一响应；适配层的 LLMError 会转为错误响应。
@@ -157,6 +159,7 @@ class LLMClient:
                 stream=stream,
                 timeout=effective_timeout,
                 extra_body=request_extra,
+                effort=effort,
                 on_delta=on_content,
                 on_reasoning=on_reasoning,
             )

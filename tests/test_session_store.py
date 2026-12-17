@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import copy
+import json
 import os
 import sqlite3
 import tempfile
@@ -89,6 +90,7 @@ class SessionStoreTestCase(unittest.TestCase):
                 "workspace_dir",
                 "model",
                 "mode",
+                "effort",
                 "created_at",
                 "updated_at",
                 "message_count",
@@ -99,6 +101,67 @@ class SessionStoreTestCase(unittest.TestCase):
         self.assertEqual(tables, {"sessions"})
         self.assertIn("idx_sessions_updated_at", indexes)
         self.assertIn("idx_sessions_workspace_updated", indexes)
+
+    def test_existing_database_without_effort_column_is_migrated(self):
+        old_db = self.tmp_path / "old.sqlite3"
+        conn = sqlite3.connect(old_db)
+        try:
+            conn.execute(
+                """
+                CREATE TABLE sessions (
+                    session_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    is_manual_title INTEGER NOT NULL DEFAULT 0,
+                    workspace_dir TEXT NOT NULL DEFAULT '',
+                    model TEXT,
+                    mode TEXT NOT NULL DEFAULT 'default',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    message_count INTEGER NOT NULL DEFAULT 0,
+                    turn_count INTEGER NOT NULL DEFAULT 0,
+                    payload_json TEXT NOT NULL
+                )
+                """
+            )
+            manager = make_manager()
+            conn.execute(
+                "INSERT INTO sessions (session_id, title, is_manual_title, "
+                "workspace_dir, model, mode, created_at, updated_at, "
+                "message_count, turn_count, payload_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "old00001",
+                    "旧会话",
+                    0,
+                    "",
+                    "old-model",
+                    "default",
+                    "2026-01-01T10:00:00.000000",
+                    "2026-01-01T10:00:00.000000",
+                    len(manager.chunks),
+                    1,
+                    json.dumps(manager.to_json(), ensure_ascii=False),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        store = SessionStore(old_db)
+        conn = sqlite3.connect(old_db)
+        try:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+        finally:
+            conn.close()
+        self.assertIn("effort", columns)
+        loaded = store.load("old00001")
+        self.assertIsNotNone(loaded)
+        self.assertIsNone(loaded.effort)
+        self.assertIsNone(loaded.meta()["effort"])
+
+        saved = store.save(make_manager(), "old00001", effort="low")
+        self.assertEqual(saved["effort"], "low")
+        self.assertEqual(store.load("old00001").effort, "low")
 
     def test_default_path_is_isolated_from_paw_database(self):
         fake_home = self.tmp_path / "home"
@@ -148,6 +211,10 @@ class SessionStoreTestCase(unittest.TestCase):
         self.assertEqual(manual["title"], "手动 标题")
         self.assertTrue(manual["is_manual_title"])
         self.assertEqual(self.store.list_sessions(), [])
+
+    def test_new_session_metadata_includes_effort(self):
+        self.assertIsNone(self.store.new_session()["effort"])
+        self.assertEqual(self.store.new_session(effort="high")["effort"], "high")
 
     def test_save_refuses_sessions_without_valid_user_message(self):
         empty = ChunkManager()
@@ -349,6 +416,25 @@ class SessionStoreTestCase(unittest.TestCase):
         edited = self.store.save(manager, session_id, updated_at="2026-01-01T14:00:00")
         self.assertEqual(edited["title"], "编辑后的首条问题")
         self.assertFalse(edited["is_manual_title"])
+
+    def test_effort_is_preserved_when_omitted_and_cleared_explicitly(self):
+        meta = self.store.save(make_manager(), model="m", effort="high")
+        session_id = meta["session_id"]
+        self.assertEqual(meta["effort"], "high")
+        self.assertEqual(self.store.load(session_id).effort, "high")
+
+        manager = make_manager("第二轮问题", "第二轮回答")
+        updated = self.store.save(manager, session_id, model="m2")
+        self.assertEqual(updated["effort"], "high")
+        self.assertEqual(self.store.load(session_id).meta(), updated)
+
+        cleared = self.store.save(manager, session_id, effort=None)
+        self.assertIsNone(cleared["effort"])
+        self.assertIsNone(self.store.load(session_id).effort)
+
+        with self.assertRaises(ValueError):
+            self.store.save(manager, session_id, effort="   ")
+        self.assertIsNone(self.store.load(session_id).effort)
 
     def test_save_require_existing_does_not_create_unknown_session(self):
         with self.assertRaises(SessionNotFoundError):
