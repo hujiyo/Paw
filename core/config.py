@@ -177,7 +177,7 @@ def _coerce_value(class_name: str, field_name: str, type_hint: Any, value: Any) 
 
 
 def _legacy_config_path() -> Optional[Path]:
-    """旧版本把 config.yaml 放在 backend 源码目录。"""
+    """旧版本把 config.yaml 放在仓库根目录。"""
     candidate = Path(__file__).resolve().parent.parent / "config.yaml"
     return candidate if candidate.exists() else None
 
