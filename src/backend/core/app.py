@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional
 from core import events as ev
 from core.agent import AgentKernel, TurnOutcome
 from core.catalog import build_registry, register_memory_tools
-from core.config import AppConfig, data_dir, load_config
+from core.config import AppConfig, data_dir, load_config, resolve_api_key
 from core.context import ContextBudget
 from core.llm import LLMClient
 from core.prompts import SystemPromptBuilder
@@ -65,7 +65,7 @@ class PawApp:
         api = self.config.api
         return LLMClient(
             api.url,
-            api.key,
+            resolve_api_key(api),
             self.model or "default",
             style=api.style,
             temperature=api.temperature,

@@ -6,7 +6,9 @@ identity:
   username: hujiyo
   honey: 老公
 api:
+  # 直接填写密钥，或把环境变量名填到 key_env（优先于 key），密钥留在环境变量里
   key: ""
+  key_env: ""
   url: https://open.bigmodel.cn/api/coding/paas/v4/chat/completions
   model: glm-4.7
   # 接口协议：auto 按 url 推断，也可显式写 openai / anthropic / azure
