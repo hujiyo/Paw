@@ -159,6 +159,7 @@ class FileToolTests(unittest.TestCase):
             (many / f"{index:03}.txt").write_text("", encoding="utf-8")
         capped = self.tools.glob("*.txt", path="many")
         self.assertEqual(len(capped.splitlines()), 101)
+        self.assertIn("many/000.txt", capped.splitlines())
         self.assertIn("Results truncated", capped)
         self.assertIn("showing first 100", capped)
 
@@ -242,7 +243,7 @@ class FileToolTests(unittest.TestCase):
             schema["function"]["name"]: schema["function"] for schema in td.TOOLS_SCHEMA
         }
         self.assertIn("PARTIAL notice", functions["read_file"]["description"])
-        self.assertIn("must read", functions["write_file"]["description"])
+        self.assertIn("read it with read_file", functions["write_file"]["description"])
         self.assertIn("exactly once", functions["edit_file"]["description"])
         self.assertIn("regular expression", functions["grep"]["description"])
 

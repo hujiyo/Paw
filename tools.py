@@ -384,13 +384,10 @@ class BaseTools:
             for relative in candidates:
                 full = (base / relative).resolve()
                 try:
-                    display = full.relative_to(base).as_posix()
-                except ValueError:
-                    continue
-                try:
                     full.relative_to(self.sandbox_dir)
                 except ValueError:
                     continue
+                display = full.relative_to(self.sandbox_dir).as_posix()
                 if full.is_dir():
                     display += "/"
                 matches.append(display)

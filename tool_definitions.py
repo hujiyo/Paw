@@ -57,7 +57,7 @@ SCHEMA_WRITE_FILE = {
     "type": "function",
     "function": {
         "name": "write_file",
-        "description": "Create a new file or replace an existing file's entire contents. Parent directories are created automatically. You must read an existing file with read_file first; the write fails if the file changed since that read. Use edit_file for targeted changes.",
+        "description": "Create a new file or replace an existing file's entire contents. Parent directories are created automatically. Before replacing a file, read it with read_file or write it with write_file in this session; the call fails if the file changed since then. Use edit_file for targeted changes.",
         "parameters": {
             "type": "object",
             "properties": {
