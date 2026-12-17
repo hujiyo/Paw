@@ -23,6 +23,7 @@ import time
 import sqlite3
 import math
 import asyncio
+from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, List, Any, Optional
@@ -121,8 +122,18 @@ class SQLiteConversationStore:
         self.embedding_client = embedding_client
         self._init_db()
 
+    @contextmanager
+    def _connect(self):
+        """事务结束后显式关闭连接，避免 Windows 下数据库文件被长期占用。"""
+        conn = sqlite3.connect(self.db_path)
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
     def _init_db(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS conversations (
@@ -161,7 +172,7 @@ class SQLiteConversationStore:
             **(metadata or {})
         }
 
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO conversations
@@ -190,7 +201,7 @@ class SQLiteConversationStore:
 
         query_embedding = await self.embedding_client.embed(f"用户: {query}")
 
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             if project:
                 rows = conn.execute(
@@ -225,13 +236,13 @@ class SQLiteConversationStore:
         return scored[: max(1, n_results)]
 
     def get_stats(self) -> Dict[str, Any]:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             row = conn.execute("SELECT COUNT(1) FROM conversations").fetchone()
             total = int(row[0]) if row else 0
         return {"total_conversations": total, "storage_path": str(self.db_path)}
 
     def list_all(self, project: Optional[str] = None, limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             if project:
                 rows = conn.execute(
@@ -271,7 +282,7 @@ class SQLiteConversationStore:
 
     def delete(self, doc_id: str) -> bool:
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with self._connect() as conn:
                 cur = conn.execute("DELETE FROM conversations WHERE id = ?", (doc_id,))
                 return cur.rowcount > 0
         except Exception:
@@ -281,7 +292,7 @@ class SQLiteConversationStore:
         if not doc_ids:
             return 0
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with self._connect() as conn:
                 cur = conn.executemany("DELETE FROM conversations WHERE id = ?", [(i,) for i in doc_ids])
                 return cur.rowcount or 0
         except Exception:
