@@ -31,13 +31,13 @@ SCHEMA_READ_FILE = {
     "type": "function",
     "function": {
         "name": "read_file",
-        "description": "Reads a file at the specified path. The file_path parameter must be an absolute path. You can optionally specify offset and limit to read large files. Text files are returned with 1-indexed line numbers.",
+        "description": "Read a text file. Returns 1-indexed line numbers and an explicit PARTIAL notice when output is truncated. Use offset and limit to read a larger file in chunks.",
         "parameters": {
             "type": "object",
             "properties": {
                 "file_path": {
                     "type": "string",
-                    "description": "The path to the file to read. Must be an absolute path."
+                    "description": "Path relative to the workspace, or an absolute path inside it."
                 },
                 "offset": {
                     "type": "integer",
@@ -45,7 +45,7 @@ SCHEMA_READ_FILE = {
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "The number of lines to read."
+                    "description": "Maximum number of lines to read."
                 }
             },
             "required": ["file_path"]
@@ -53,21 +53,21 @@ SCHEMA_READ_FILE = {
     }
 }
 
-SCHEMA_WRITE_TO_FILE = {
+SCHEMA_WRITE_FILE = {
     "type": "function",
     "function": {
-        "name": "write_to_file",
-        "description": "Use this tool to create new files. The file and any parent directories will be created for you if they do not already exist. NEVER use this tool to modify or overwrite existing files. Always first confirm that file_path does not exist before calling this tool.",
+        "name": "write_file",
+        "description": "Create a new file or replace an existing file's entire contents. Parent directories are created automatically. You must read an existing file with read_file first; the write fails if the file changed since that read. Use edit_file for targeted changes.",
         "parameters": {
             "type": "object",
             "properties": {
                 "file_path": {
                     "type": "string",
-                    "description": "The target file to create and write code to."
+                    "description": "Path relative to the workspace, or an absolute path inside it."
                 },
                 "content": {
                     "type": "string",
-                    "description": "The code contents to write to the file."
+                    "description": "The full text to write to the file."
                 }
             },
             "required": ["file_path", "content"]
@@ -75,47 +75,30 @@ SCHEMA_WRITE_TO_FILE = {
     }
 }
 
-SCHEMA_DELETE_FILE = {
+SCHEMA_EDIT_FILE = {
     "type": "function",
     "function": {
-        "name": "delete_file",
-        "description": "Delete a file or directory at the specified path. Use with caution as this operation cannot be undone. For directories, this will recursively delete all contents.",
+        "name": "edit_file",
+        "description": "Replace an exact string in a file. old_string must match exactly once unless replace_all is true; otherwise the call fails without changing the file. Read the file with read_file or write it with write_file before editing; the call fails if the file changed since then. Use write_file only to create or fully replace a file.",
         "parameters": {
             "type": "object",
             "properties": {
                 "file_path": {
                     "type": "string",
-                    "description": "The path to the file or directory to delete"
-                }
-            },
-            "required": ["file_path"]
-        }
-    }
-}
-
-SCHEMA_EDIT = {
-    "type": "function",
-    "function": {
-        "name": "edit",
-        "description": "Performs exact string replacements in files. You must use read_file at least once before editing. The edit will FAIL if old_string is not unique in the file. Use replace_all to change every instance. The edit will FAIL if old_string and new_string are identical.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "file_path": {
-                    "type": "string",
-                    "description": "The path to the file to modify, absolute path"
+                    "description": "Path relative to the workspace, or an absolute path inside it."
                 },
                 "old_string": {
                     "type": "string",
-                    "description": "The text to replace. MUST be unique in the file unless replace_all is true"
+                    "description": "The exact text to replace. It must occur once unless replace_all is true."
                 },
                 "new_string": {
                     "type": "string",
-                    "description": "The text to replace it with (must be different from old_string)"
+                    "description": "The replacement text. It must differ from old_string."
                 },
                 "replace_all": {
                     "type": "boolean",
-                    "description": "Replace all occurrences of old_string (default false)"
+                    "description": "Replace every exact match. Default false; when false, a non-unique match fails.",
+                    "default": False
                 }
             },
             "required": ["file_path", "old_string", "new_string"]
@@ -123,126 +106,56 @@ SCHEMA_EDIT = {
     }
 }
 
-SCHEMA_MULTI_EDIT = {
+SCHEMA_GLOB = {
     "type": "function",
     "function": {
-        "name": "multi_edit",
-        "description": "This is a tool for making multiple edits to a single file in one operation. All edits are applied in sequence. Each edit operates on the result of the previous edit. All edits must be valid for the operation to succeed - if any edit fails, none will be applied.",
+        "name": "glob",
+        "description": "Find files and directories by glob pattern, such as `**/*.py`. Paths are relative to the workspace. Results are capped, and truncation is reported explicitly. Use grep to search file contents.",
         "parameters": {
             "type": "object",
             "properties": {
-                "file_path": {
-                    "type": "string",
-                    "description": "The path to the file to modify, absolute path"
-                },
-                "edits": {
-                    "type": "array",
-                    "description": "Array of edit operations to perform sequentially on the file",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "old_string": {
-                                "type": "string",
-                                "description": "The text to replace"
-                            },
-                            "new_string": {
-                                "type": "string",
-                                "description": "The text to replace it with (must be different from old_string)"
-                            },
-                            "replace_all": {
-                                "type": "boolean",
-                                "description": "Replace all occurrences of old_string (default false)"
-                            }
-                        },
-                        "required": ["old_string", "new_string"]
-                    }
-                }
-            },
-            "required": ["file_path", "edits"]
-        }
-    }
-}
-
-SCHEMA_FIND_BY_NAME = {
-    "type": "function",
-    "function": {
-        "name": "find_by_name",
-        "description": "Search for files and subdirectories within a specified directory. Pattern uses the glob format. Results are capped at 50 matches.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "search_directory": {
-                    "type": "string",
-                    "description": "The directory to search within"
-                },
                 "pattern": {
                     "type": "string",
-                    "description": "Pattern to search for, supports glob format"
+                    "description": "Glob pattern, for example `**/*.py` or `src/**/*.ts`."
                 },
-                "max_depth": {
-                    "type": "integer",
-                    "description": "Optional, maximum depth to search"
-                },
-                "type": {
+                "path": {
                     "type": "string",
-                    "enum": ["file", "directory", "any"],
-                    "description": "Optional, type filter"
+                    "description": "Directory to search, relative to the workspace or absolute inside it. Defaults to the workspace root."
                 }
             },
-            "required": ["search_directory", "pattern"]
+            "required": ["pattern"]
         }
     }
 }
 
-SCHEMA_GREP_SEARCH = {
+SCHEMA_GREP = {
     "type": "function",
     "function": {
-        "name": "grep_search",
-        "description": "A powerful search tool(仅本地文件系统内搜索). Set is_regex to True to support full regex syntax. Filter files with includes parameter in glob format.",
+        "name": "grep",
+        "description": "Search file contents using a regular expression. Use include to filter files with glob patterns. Returns path:line:text matches; results are capped with an explicit truncation notice. Use read_file to inspect surrounding lines.",
         "parameters": {
             "type": "object",
             "properties": {
-                "query": {
+                "pattern": {
                     "type": "string",
-                    "description": "The search term or pattern to look for within files."
+                    "description": "Regular expression to search for on each line."
                 },
-                "search_path": {
+                "path": {
                     "type": "string",
-                    "description": "The path to search. This can be a directory or a file."
+                    "description": "File or directory to search, relative to the workspace or absolute inside it. Defaults to the workspace root."
                 },
-                "includes": {
+                "include": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Glob patterns to filter files. Example: [\"*.py\"] or [\"*.js\", \"*.ts\"]"
+                    "description": "Glob patterns to filter files, such as [\"*.py\"] or [\"src/**/*.ts\"]."
                 },
                 "case_sensitive": {
                     "type": "boolean",
-                    "description": "If true, performs a case-sensitive search. Defaults to false."
-                },
-                "is_regex": {
-                    "type": "boolean",
-                    "description": "If true, treats query as a regular expression pattern."
+                    "description": "Match case when true (default). Set false for case-insensitive search.",
+                    "default": True
                 }
             },
-            "required": ["query", "search_path"]
-        }
-    }
-}
-
-SCHEMA_LIST_DIR = {
-    "type": "function",
-    "function": {
-        "name": "list_dir",
-        "description": "Lists files and directories in a given path. The path parameter must be an absolute path to a directory that exists. For each item, output will have: relative path, and size in bytes if file.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "directory_path": {
-                    "type": "string",
-                    "description": "The absolute path to the directory to list (must be absolute, not relative)"
-                }
-            },
-            "required": ["directory_path"]
+            "required": ["pattern"]
         }
     }
 }
@@ -503,73 +416,44 @@ def register_all_tools(tools_instance):
     - 本次重构保持功能一致，暂不添加压缩策略
     """
     
-    # === 文件读写工具 ===
-    
+    # === 文件工具 ===
+
     register_tool(
         name="read_file",
         schema=SCHEMA_READ_FILE,
         handler=tools_instance.read_file,
-        # 暂时不压缩，保持原有行为
-        # 后续可添加: singleton_key=key_by_arg("file_path"), max_instances=5
         category="file"
     )
-    
+
     register_tool(
-        name="write_to_file",
-        schema=SCHEMA_WRITE_TO_FILE,
-        handler=tools_instance.write_to_file,
-        # 暂时不压缩，保持原有行为
-        # 后续可添加: result_transform=transform_to_summary("✓ 写入 {file_path}")
+        name="write_file",
+        schema=SCHEMA_WRITE_FILE,
+        handler=tools_instance.write_file,
         category="file"
     )
-    
+
     register_tool(
-        name="delete_file",
-        schema=SCHEMA_DELETE_FILE,
-        handler=tools_instance.delete_file,
-        category="file"
-    )
-    
-    # === 文件编辑工具 ===
-    
-    register_tool(
-        name="edit",
-        schema=SCHEMA_EDIT,
-        handler=tools_instance.edit,
+        name="edit_file",
+        schema=SCHEMA_EDIT_FILE,
+        handler=tools_instance.edit_file,
         category="edit"
     )
-    
+
     register_tool(
-        name="multi_edit",
-        schema=SCHEMA_MULTI_EDIT,
-        handler=tools_instance.multi_edit,
-        category="edit"
-    )
-    
-    # === 搜索工具 ===
-    
-    register_tool(
-        name="find_by_name",
-        schema=SCHEMA_FIND_BY_NAME,
-        handler=tools_instance.find_by_name,
+        name="glob",
+        schema=SCHEMA_GLOB,
+        handler=tools_instance.glob,
         category="search"
     )
-    
+
     register_tool(
-        name="grep_search",
-        schema=SCHEMA_GREP_SEARCH,
-        handler=tools_instance.grep_search,
+        name="grep",
+        schema=SCHEMA_GREP,
+        handler=tools_instance.grep,
         category="search"
     )
-    
-    register_tool(
-        name="list_dir",
-        schema=SCHEMA_LIST_DIR,
-        handler=tools_instance.list_dir,
-        category="search"
-    )
-    
-    # === Shell 工具（已有 singleton 优化）===
+
+# === Shell 工具（已有 singleton 优化）===
     # 这些工具共享一个 "shell" chunk，通过 ChunkType.SHELL 实现
     # 注意：shell 的 singleton 逻辑目前在 ChunkManager 中特殊处理
     # 这里只是标记，实际逻辑保持不变
@@ -923,13 +807,10 @@ BRANCH_TOOL_NAMES = [
 # 主工具名称列表（便于批量激活/禁用）
 MAIN_TOOL_NAMES = [
     "read_file",
-    "write_to_file",
-    "delete_file",
-    "edit",
-    "multi_edit",
-    "find_by_name",
-    "grep_search",
-    "list_dir",
+    "write_file",
+    "edit_file",
+    "glob",
+    "grep",
     "run_command",
     "open_shell",
     "interrupt_command",
@@ -937,10 +818,8 @@ MAIN_TOOL_NAMES = [
     "search_web",
     "load_url_content",
     "read_page",
-    # TODO-list 工具
     "update_plan",
     "get_plan",
-    # Skill 工具
     "load_skill",
     "run_skill_script",
 ]
@@ -974,13 +853,10 @@ def deactivate_branch_mode():
 
 TOOLS_SCHEMA = [
     SCHEMA_READ_FILE,
-    SCHEMA_WRITE_TO_FILE,
-    SCHEMA_DELETE_FILE,
-    SCHEMA_EDIT,
-    SCHEMA_MULTI_EDIT,
-    SCHEMA_FIND_BY_NAME,
-    SCHEMA_GREP_SEARCH,
-    SCHEMA_LIST_DIR,
+    SCHEMA_WRITE_FILE,
+    SCHEMA_EDIT_FILE,
+    SCHEMA_GLOB,
+    SCHEMA_GREP,
     SCHEMA_RUN_COMMAND,
     SCHEMA_OPEN_SHELL,
     SCHEMA_INTERRUPT_COMMAND,

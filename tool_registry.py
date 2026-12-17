@@ -63,8 +63,8 @@ class ToolConfig:
     # 函数签名: (args: dict, result: Any) -> str
     #
     # 示例：
-    # - write_to_file: lambda args, r: f"✓ 写入 {args['file_path']}"
-    # - grep_search: lambda args, r: truncate_results(r, max_lines=10)
+    # - write_file: lambda args, r: f"✓ 写入 {args['file_path']}"
+    # - grep: lambda args, r: truncate_results(r, max_lines=10)
     
     # === 元数据（可选）===
     category: str = "general"              # 工具分类（用于 UI 分组等）

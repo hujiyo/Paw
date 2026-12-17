@@ -511,67 +511,42 @@ class Paw:
                 range_str = f"(all {total_lines}行)"
             return {'line1': f"{filename} {range_str}", 'line2': '', 'has_line2': False}
         
-        elif tool_name == "write_to_file":
+        elif tool_name == "write_file":
             path = args.get("file_path", "")
             filename = path.split('/')[-1].split('\\')[-1] if path else ""
             return {'line1': filename, 'line2': '', 'has_line2': False}
-        
-        elif tool_name == "delete_file":
+
+        elif tool_name == "edit_file":
             path = args.get("file_path", "")
             filename = path.split('/')[-1].split('\\')[-1] if path else ""
             return {'line1': filename, 'line2': '', 'has_line2': False}
-        
-        elif tool_name in ["edit", "multi_edit"]:
-            path = args.get("file_path", "")
-            filename = path.split('/')[-1].split('\\')[-1] if path else ""
-            return {'line1': filename, 'line2': '', 'has_line2': False}
-        
-        elif tool_name == "list_dir":
-            path = args.get("directory_path", ".")
-            # 解析 list_dir 返回格式: "[dir] name/" 或 "[file] name (size)"
-            lines = result.strip().split('\n') if result.strip() else []
-            # 跳过第一行 "Contents of ..." 
-            items = [l for l in lines if l.startswith('[')]
-            count = len(items)
-            # 提取文件/目录名
-            names = []
-            for item in items[:3]:
-                # "[dir] name/" 或 "[file] name (size)"
-                if '] ' in item:
-                    name = item.split('] ')[1].split(' (')[0].rstrip('/')
-                    names.append(name)
-            preview = ', '.join(names)
-            if count > 3:
-                preview += f'... (+{count-3})'
-            return {'line1': path, 'line2': preview, 'has_line2': count > 0}
-        
-        elif tool_name == "find_by_name":
+
+        elif tool_name == "glob":
             pattern = args.get("pattern", "")
-            search_dir = args.get("search_directory", ".")
-            items = result.strip().split('\n') if result.strip() else []
-            count = len(items) if items and items[0] else 0
-            if count == 0:
+            lines = [
+                line for line in result.strip().split('\n')
+                if line and not line.startswith('[') and not line.startswith('No matches')
+            ]
+            if not lines:
                 return {'line1': f'"{pattern}" 无匹配', 'line2': '', 'has_line2': False}
-            # 提取文件名
-            names = [i.split('/')[-1].split('\\')[-1] for i in items[:3]]
+            names = [line.rstrip('/').split('/')[-1] for line in lines[:3]]
             preview = ', '.join(names)
-            if count > 3:
-                preview += f'... (+{count-3})'
-            return {'line1': f'"{pattern}" {count}匹配', 'line2': preview, 'has_line2': True}
-        
-        elif tool_name == "grep_search":
-            query = args.get("query", "")
-            # 结果可能是 "Found X matches in Y files" 或具体匹配行
+            if len(lines) > 3:
+                preview += f'... (+{len(lines)-3})'
+            return {'line1': f'"{pattern}" {len(lines)}匹配', 'line2': preview, 'has_line2': True}
+
+        elif tool_name == "grep":
+            pattern = args.get("pattern", "")
             result_text = result.strip()
-            if not result_text or "no matches" in result_text.lower():
-                return {'line1': f'"{query}" 无匹配', 'line2': '', 'has_line2': False}
-            # 第一行显示搜索词，第二行显示结果摘要
-            lines = result_text.split('\n')
-            summary = lines[0][:60] + '...' if len(lines[0]) > 60 else lines[0]
+            if not result_text or result_text.startswith('No matches found'):
+                return {'line1': f'"{pattern}" 无匹配', 'line2': '', 'has_line2': False}
+            lines = [line for line in result_text.split('\n') if line and not line.startswith('[')]
+            first = lines[0] if lines else ''
+            summary = first[:60] + '...' if len(first) > 60 else first
             if len(lines) > 1:
                 summary += f' (+{len(lines)-1})'
-            return {'line1': f'"{query}"', 'line2': summary, 'has_line2': True}
-        
+            return {'line1': f'"{pattern}"', 'line2': summary, 'has_line2': True}
+
         elif tool_name == "wait":
             seconds = args.get("seconds", 0)
             return {'line1': f"{seconds}s", 'line2': '', 'has_line2': False}

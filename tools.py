@@ -4,15 +4,17 @@
 """
 import os
 import subprocess
-import json
-import tempfile
 import shutil
 import yaml
+import glob as globlib
+import fnmatch
+import hashlib
+import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 import time
 import sys
-from tool_errors import ToolError
 from terminal import ThreadedTerminal
 
 
@@ -23,6 +25,23 @@ _SKILL_SCRIPT_INTERPRETERS = {
     ".bat": ("cmd.exe", "cmd"),
     ".js": ("node",),
 }
+
+_READ_MAX_LINES = 2000
+_READ_MAX_CHARS = 80_000
+_GLOB_MAX_RESULTS = 100
+_GREP_MAX_MATCHES = 100
+_GREP_MAX_LINE_CHARS = 500
+
+
+@dataclass(frozen=True)
+class _FileSnapshot:
+    """最近一次 read_file 看到的文件版本。"""
+
+    sha256: str
+
+
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _skills_root() -> Path:
@@ -92,6 +111,7 @@ class BaseTools:
         terminal_config = config.get('terminal', {}) if config else {}
         # 终端启动时通过 getter 读取当前沙盒目录，目录切换后不会沿用旧目录
         self.async_shell = ThreadedTerminal(lambda: self._sandbox_dir, terminal_config)
+        self._file_snapshots: Dict[Path, _FileSnapshot] = {}
 
     @property
     def sandbox_dir(self) -> Path:
@@ -144,241 +164,253 @@ class BaseTools:
         # 最后的备用方案
         return Path.home() / "Desktop"
     
+    def _display_path(self, path: Path) -> str:
+        """展示相对于工作目录的路径。"""
+        try:
+            return path.relative_to(self.sandbox_dir).as_posix() or "."
+        except ValueError:
+            return str(path)
+
+    def _read_text_file(self, path: Path) -> Tuple[str, str, bool, bytes]:
+        """读取 UTF-8 文本，返回统一换行为 \\n 的文本、原换行符、BOM 状态和原始字节。"""
+        raw = path.read_bytes()
+        has_bom = raw.startswith(b"\xef\xbb\xbf")
+        try:
+            text = raw.decode("utf-8-sig" if has_bom else "utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f"{self._display_path(path)} is not valid UTF-8 text; use the terminal to inspect or convert it"
+            ) from exc
+        newline = "\r\n" if "\r\n" in text else "\n"
+        return _normalize_newlines(text), newline, has_bom, raw
+
+    def _encode_text(self, text: str, newline: str, has_bom: bool) -> bytes:
+        normalized = _normalize_newlines(text)
+        if newline != "\n":
+            normalized = normalized.replace("\n", newline)
+        data = normalized.encode("utf-8")
+        return (b"\xef\xbb\xbf" + data) if has_bom else data
+
+    def _record_file_snapshot(self, path: Path, raw: bytes) -> None:
+        self._file_snapshots[path] = _FileSnapshot(
+            sha256=hashlib.sha256(raw).hexdigest(),
+        )
+
     def read_file(self, file_path: str, offset: int = None, limit: int = None) -> str:
-        """Reads a file at the specified path.
-        
-        Args:
-            file_path: The path to the file to read
-            offset: The 1-indexed line number to start reading from
-            limit: The number of lines to read
-            
-        Returns:
-            File content string with line numbers
-        """
+        """读取工作区内的 UTF-8 文本文件，返回带行号的内容。"""
         try:
             resolved_path = self._resolve_path(file_path)
-            if not resolved_path.exists():
-                return f"Error: File not found {resolved_path}"
-            
-            with open(resolved_path, 'r', encoding='utf-8') as f:
-                lines = f.readlines()
-                
-            # If line range specified
-            if offset is not None:
-                start_idx = max(0, offset - 1)
-                end_idx = (start_idx + limit) if limit else len(lines)
-                selected_lines = lines[start_idx:end_idx]
-                # Add line numbers
-                result = []
-                for i, line in enumerate(selected_lines, start=offset):
-                    result.append(f"{i:4d}→{line.rstrip()}")
-                return "\n".join(result)
-            
-            return ''.join(lines)
-        except Exception as e:
-            return f"Failed to read file: {e}"
+        except ValueError as exc:
+            return f"Error: {exc}"
+        if not resolved_path.is_file():
+            return f"Error: File not found: {file_path}"
+
+        try:
+            text, _newline, _has_bom, raw = self._read_text_file(resolved_path)
+        except (OSError, ValueError) as exc:
+            return f"Error: {exc}"
+
+        if offset is not None and (isinstance(offset, bool) or not isinstance(offset, int)):
+            return "Error: offset must be a positive integer"
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
+            return "Error: limit must be a positive integer"
+
+        lines = text.splitlines()
+        total_lines = len(lines)
+        start_line = offset if offset is not None else 1
+        if total_lines == 0:
+            if start_line != 1:
+                return f"Error: offset {start_line} is beyond the end of the file (0 lines)"
+            self._record_file_snapshot(resolved_path, raw)
+            return f"(empty file: {self._display_path(resolved_path)})"
+        if start_line < 1:
+            return "Error: offset must be a positive integer"
+        if start_line > total_lines:
+            return f"Error: offset {start_line} is beyond the end of the file ({total_lines} lines)"
+
+        start_index = start_line - 1
+        requested_end = total_lines if limit is None else min(total_lines, start_index + limit)
+        shown_end = min(requested_end, start_index + _READ_MAX_LINES)
+        numbered = "\n".join(
+            f"{number:>4}→{lines[number - 1]}"
+            for number in range(start_index + 1, shown_end + 1)
+        )
+        truncated = shown_end < requested_end
+        if len(numbered) > _READ_MAX_CHARS:
+            cut = numbered.rfind("\n", 0, _READ_MAX_CHARS)
+            if cut <= 0:
+                cut = _READ_MAX_CHARS
+            numbered = numbered[:cut] + "…"
+            truncated = True
+
+        self._record_file_snapshot(resolved_path, raw)
+
+        if truncated:
+            numbered += (
+                f"\n\n[PARTIAL view: output truncated; file has {total_lines} lines. "
+                "Use offset and limit with read_file to read more.]"
+            )
+        elif shown_end < total_lines:
+            numbered += (
+                f"\n\n[Read lines {start_line}-{shown_end} of {total_lines}. "
+                f"Use offset={shown_end + 1} to continue.]"
+            )
+        return numbered
     
-    def write_to_file(self, file_path: str, content: str) -> str:
-        """Create new files. The file and any parent directories will be created.
-        
-        Args:
-            file_path: The target file to create and write to
-            content: The code contents to write to the file
-            
-        Returns:
-            Success or failure message
-        """
+    def write_file(self, file_path: str, content: str) -> str:
+        """创建文件或替换已有文件的完整内容。"""
+        if not isinstance(content, str):
+            return "Error: content must be a string"
         try:
             resolved_path = self._resolve_path(file_path)
-            resolved_path.parent.mkdir(parents=True, exist_ok=True)
-            
-            with open(resolved_path, 'w', encoding='utf-8') as f:
-                f.write(content)
-            
-            return f"Success: Written to {resolved_path} ({len(content)} bytes)"
-        except Exception as e:
-            return f"Failed to write file: {e}"
-    
-    def delete_file(self, file_path: str) -> str:
-        """Delete a file or directory at the specified path.
-        
-        Args:
-            file_path: The path to the file or directory to delete
-            
-        Returns:
-            Success or failure message
-        """
+        except ValueError as exc:
+            return f"Error: {exc}"
+
+        action = "Updated"
         try:
-            resolved_path = self._resolve_path(file_path)
-            
-            if not resolved_path.exists():
-                return ToolError.file_not_found(str(resolved_path))
-            
-            if resolved_path.is_file():
-                resolved_path.unlink()
-                return f"Success: Deleted file {resolved_path.name}"
-            elif resolved_path.is_dir():
-                shutil.rmtree(resolved_path)
-                return f"Success: Deleted directory {resolved_path.name} and all contents"
+            if resolved_path.exists():
+                if not resolved_path.is_file():
+                    return f"Error: Target is not a file: {file_path}"
+                _text, newline, has_bom, current_raw = self._read_text_file(resolved_path)
+                snapshot = self._file_snapshots.get(resolved_path)
+                if snapshot is None:
+                    return (
+                        f"Error: {self._display_path(resolved_path)} must be read with read_file "
+                        "before it can be replaced"
+                    )
+                if hashlib.sha256(current_raw).hexdigest() != snapshot.sha256:
+                    return (
+                        f"Error: {self._display_path(resolved_path)} changed on disk since it was read. "
+                        "Call read_file again before replacing it."
+                    )
+                raw = self._encode_text(content, newline, has_bom)
+                resolved_path.write_bytes(raw)
             else:
-                return "Error: Unknown file type"
-                
-        except PermissionError:
-            return f"Error: Permission denied for {resolved_path}"
-        except Exception as e:
-            return f"Failed to delete: {e}"
-    
-    def edit(self, file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
-        """Performs exact string replacements in files.
-        
-        Args:
-            file_path: The path to the file to modify
-            old_string: The text to replace (must be unique unless replace_all is true)
-            new_string: The text to replace it with
-            replace_all: Replace all occurrences (default false)
-            
-        Returns:
-            Success or failure message
-        """
+                resolved_path.parent.mkdir(parents=True, exist_ok=True)
+                raw = content.encode("utf-8")
+                with open(resolved_path, "xb") as handle:
+                    handle.write(raw)
+                action = "Created"
+        except (OSError, ValueError) as exc:
+            return f"Error: {exc}"
+
+        self._record_file_snapshot(resolved_path, raw)
+        return (
+            f"Success: {action} {self._display_path(resolved_path)} "
+            f"({len(raw)} bytes)"
+        )
+
+    def edit_file(
+        self,
+        file_path: str,
+        old_string: str,
+        new_string: str,
+        replace_all: bool = False,
+    ) -> str:
+        """在已读取且未变化的文件中做精确字符串替换。"""
+        if not isinstance(old_string, str) or not old_string:
+            return "Error: old_string must be a non-empty string"
+        if not isinstance(new_string, str):
+            return "Error: new_string must be a string"
+        old_text = _normalize_newlines(old_string)
+        new_text = _normalize_newlines(new_string)
+        if old_text == new_text:
+            return "Error: old_string and new_string must be different"
         try:
             resolved_path = self._resolve_path(file_path)
-            if not resolved_path.exists():
-                return f"Error: File not found {resolved_path}"
-            
-            with open(resolved_path, 'r', encoding='utf-8') as f:
-                content = f.read()
-            
-            # Check if old_string exists
-            if old_string not in content:
-                return f"Error: Could not find text '{old_string[:50]}...'"
-            
-            # Check if old_string and new_string are identical
-            if old_string == new_string:
-                return "Error: old_string and new_string are identical"
-            
-            # Check uniqueness if not replace_all
-            occurrence_count = content.count(old_string)
-            if not replace_all and occurrence_count > 1:
-                return f"Error: Found {occurrence_count} occurrences of old_string. Use replace_all=true or provide more context to make it unique."
-            
-            # Perform replacement
-            if replace_all:
-                new_content = content.replace(old_string, new_string)
-                replaced_count = occurrence_count
-            else:
-                new_content = content.replace(old_string, new_string, 1)
-                replaced_count = 1
-            
-            # Write back
-            with open(resolved_path, 'w', encoding='utf-8') as f:
-                f.write(new_content)
-            
-            return f"Success: Replaced {replaced_count} occurrence(s)"
-            
-        except Exception as e:
-            return f"Failed to edit file: {e}"
-    
-    
-    def find_by_name(self, search_directory: str, pattern: str, max_depth: int = 3, type: str = "any") -> str:
-        """Search for files and subdirectories within a specified directory.
-        
-        Args:
-            search_directory: The directory to search within
-            pattern: Pattern to search for, supports glob format
-            max_depth: Maximum depth to search
-            type: Type filter - 'file', 'directory', or 'any'
-            
-        Returns:
-            List of found files
-        """
+        except ValueError as exc:
+            return f"Error: {exc}"
+        if not resolved_path.is_file():
+            return f"Error: File not found: {file_path}"
+
+        snapshot = self._file_snapshots.get(resolved_path)
+        if snapshot is None:
+            return (
+                f"Error: {self._display_path(resolved_path)} must be read with read_file "
+                "before it can be edited"
+            )
         try:
-            import fnmatch
-            
-            # Parameter validation
-            if not pattern:
-                return "Error: pattern is required"
-            if not search_directory:
-                return "Error: search_directory is required"
-                
-            search_path = self._resolve_path(search_directory)
-            if not search_path.exists():
-                return f"Error: Path not found {search_path}"
-            
-            results = []
-            
-            def search_recursive(current_path: Path, current_depth: int):
-                if current_depth > max_depth:
-                    return
-                
+            text, newline, has_bom, current_raw = self._read_text_file(resolved_path)
+        except (OSError, ValueError) as exc:
+            return f"Error: {exc}"
+        if hashlib.sha256(current_raw).hexdigest() != snapshot.sha256:
+            return (
+                f"Error: {self._display_path(resolved_path)} changed on disk since it was read. "
+                "Call read_file again before editing it."
+            )
+
+        occurrences = text.count(old_text)
+        if occurrences == 0:
+            return "Error: old_string was not found in the file"
+        if occurrences > 1 and not replace_all:
+            return (
+                f"Error: old_string occurs {occurrences} times. "
+                "Provide more surrounding context or set replace_all=true."
+            )
+        if replace_all:
+            updated = text.replace(old_text, new_text)
+            replaced_count = occurrences
+        else:
+            updated = text.replace(old_text, new_text, 1)
+            replaced_count = 1
+
+        raw = self._encode_text(updated, newline, has_bom)
+        try:
+            resolved_path.write_bytes(raw)
+        except OSError as exc:
+            return f"Error: {exc}"
+        self._record_file_snapshot(resolved_path, raw)
+        return (
+            f"Success: Replaced {replaced_count} occurrence(s) in "
+            f"{self._display_path(resolved_path)}"
+        )
+
+    def glob(self, pattern: str, path: str = ".") -> str:
+        """在工作区内按 glob 模式查找文件和目录。"""
+        if not isinstance(pattern, str) or not pattern.strip():
+            return "Error: pattern must be a non-empty string"
+        try:
+            base = self._resolve_path(path or ".")
+        except ValueError as exc:
+            return f"Error: {exc}"
+        if not base.is_dir():
+            return f"Error: Search path is not a directory: {path}"
+
+        try:
+            candidates = globlib.iglob(
+                pattern, root_dir=str(base), recursive=True, include_hidden=False
+            )
+            matches = []
+            for relative in candidates:
+                full = (base / relative).resolve()
                 try:
-                    for item in current_path.iterdir():
-                        # Check if filename matches pattern
-                        if fnmatch.fnmatch(item.name, pattern):
-                            # Apply type filter
-                            if type == "file" and not item.is_file():
-                                continue
-                            if type == "directory" and not item.is_dir():
-                                continue
-                            
-                            rel_path = item.relative_to(search_path)
-                            if item.is_dir():
-                                results.append(f"[dir] {rel_path}/")
-                            else:
-                                size = item.stat().st_size
-                                results.append(f"[file] {rel_path} ({size} bytes)")
-                        
-                        # Recursively search subdirectories
-                        if item.is_dir():
-                            search_recursive(item, current_depth + 1)
-                except PermissionError:
-                    pass
-            
-            search_recursive(search_path, 0)
-            
-            if results:
-                return f"Found {len(results)} matches in {search_path}:\n" + "\n".join(results[:50])
-            else:
-                return f"No matches found for pattern '{pattern}'"
-                
-        except PermissionError:
-            return f"Error: Permission denied for {search_path}"
-        except Exception as e:
-            return f"Failed to search: {e}"
-    
-    
-    def list_dir(self, directory_path: str) -> str:
-        """Lists files and directories in a given path.
-        
-        Args:
-            directory_path: The absolute path to the directory to list
-            
-        Returns:
-            Directory content list
-        """
-        try:
-            dir_path = self._resolve_path(directory_path)
-            if not dir_path.exists():
-                return f"Error: Directory not found {dir_path}"
-            
-            if not dir_path.is_dir():
-                return f"Error: {dir_path} is not a directory"
-            
-            items = []
-            for item in dir_path.iterdir():
-                if item.is_dir():
-                    items.append(f"[dir] {item.name}/")
-                else:
-                    size = item.stat().st_size
-                    items.append(f"[file] {item.name} ({size} bytes)")
-            
-            if not items:
-                return f"Directory {dir_path} is empty"
-            
-            return f"Contents of {dir_path}:\n" + "\n".join(sorted(items))
-            
-        except Exception as e:
-            return f"Error: Failed to list directory - {str(e)}"
-    
+                    display = full.relative_to(base).as_posix()
+                except ValueError:
+                    continue
+                try:
+                    full.relative_to(self.sandbox_dir)
+                except ValueError:
+                    continue
+                if full.is_dir():
+                    display += "/"
+                matches.append(display)
+        except OSError as exc:
+            return f"Error: {exc}"
+
+        matches = sorted(set(matches))
+        if not matches:
+            return f"No matches found for pattern '{pattern}' under {self._display_path(base)}"
+        truncated = len(matches) > _GLOB_MAX_RESULTS
+        if truncated:
+            matches = matches[:_GLOB_MAX_RESULTS]
+        result = "\n".join(matches)
+        if truncated:
+            result += (
+                f"\n[Results truncated: showing first {_GLOB_MAX_RESULTS} matches. "
+                "Narrow the pattern or path.]"
+            )
+        return result
+
     def run_command(self, command: str, cwd: str = None, blocking: bool = True) -> Dict[str, Any]:
         """PROPOSE a command to run on behalf of the user.
         
@@ -475,157 +507,108 @@ class BaseTools:
         }
     
     
-    def grep_search(self, query: str, search_path: str, includes: List[str] = None, 
-                    case_sensitive: bool = False, is_regex: bool = False) -> str:
-        """A powerful search tool.
-        
-        Args:
-            query: The search term or pattern to look for within files
-            search_path: The path to search (can be a directory or a file)
-            includes: Glob patterns to filter files, e.g., '*.py'
-            case_sensitive: If true, performs a case-sensitive search (default false)
-            is_regex: If true, treats query as a regular expression pattern
-            
-        Returns:
-            Search results
-        """
-        try:
-            import re
-            import fnmatch
-            
-            # Parameter validation
-            if not query:
-                return "Error: query is required"
-            if not search_path:
-                return "Error: search_path is required"
-            
-            resolved_path = self._resolve_path(search_path)
-            if not resolved_path.exists():
-                return f"Error: Path not found {resolved_path}"
-            
-            # Compile search pattern
-            if is_regex:
-                flags = 0 if case_sensitive else re.IGNORECASE
-                pattern = re.compile(query, flags)
-            else:
-                pattern = None
-            
-            results = []
-            files_searched = 0
-            
-            def should_include_file(file_path: Path) -> bool:
-                if not includes:
+    @staticmethod
+    def _include_matches(relative_path: str, include: Optional[List[str]]) -> bool:
+        if not include:
+            return True
+        name = Path(relative_path).name
+        for pattern in include:
+            if "/" in pattern or "\\" in pattern:
+                normalized = pattern.replace("\\", "/")
+                if fnmatch.fnmatch(relative_path, normalized):
                     return True
-                for pattern in includes:
-                    if fnmatch.fnmatch(file_path.name, pattern):
+                try:
+                    from pathlib import PurePosixPath
+
+                    if PurePosixPath(relative_path).match(normalized):
                         return True
-                return False
-            
-            def search_in_path(current_path: Path):
-                nonlocal files_searched
-                try:
-                    if current_path.is_file():
-                        if should_include_file(current_path):
-                            search_file(current_path)
-                    elif current_path.is_dir():
-                        for item in current_path.iterdir():
-                            if len(results) >= 100:  # Limit results
-                                return
-                            search_in_path(item)
-                except PermissionError:
+                except ValueError:
                     pass
-            
-            def search_file(file_path: Path):
-                nonlocal files_searched
-                try:
-                    files_searched += 1
-                    with open(file_path, 'r', encoding='utf-8') as f:
-                        for line_num, line in enumerate(f, 1):
-                            # Match check
-                            if is_regex:
-                                if pattern.search(line):
-                                    rel_path = file_path.relative_to(resolved_path)
-                                    results.append(f"{rel_path}:{line_num}: {line.rstrip()}")
-                            else:
-                                search_text = line if case_sensitive else line.lower()
-                                query_text = query if case_sensitive else query.lower()
-                                if query_text in search_text:
-                                    rel_path = file_path.relative_to(resolved_path)
-                                    results.append(f"{rel_path}:{line_num}: {line.rstrip()}")
-                            
-                            if len(results) >= 100:
-                                break
-                except:
-                    pass
-            
-            search_in_path(resolved_path)
-            
-            if results:
-                summary = f"Found {len(results)} matches in {files_searched} files:\n"
-                return summary + "\n".join(results[:50])
-            else:
-                return f"No matches found for '{query}'"
-                
-        except PermissionError:
-            return f"Error: Permission denied for {resolved_path}"
-        except Exception as e:
-            return f"Failed to search: {e}"
-    
-    def multi_edit(self, file_path: str, edits: List[Dict[str, str]]) -> str:
-        """Make multiple edits to a single file in one operation.
-        
-        Args:
-            file_path: The path to the file to modify
-            edits: Array of edit operations, each containing old_string and new_string
-            
-        Returns:
-            Success or failure message
-        """
+            elif fnmatch.fnmatch(name, pattern):
+                return True
+        return False
+
+    def grep(
+        self,
+        pattern: str,
+        path: str = ".",
+        include: Optional[List[str]] = None,
+        case_sensitive: bool = True,
+    ) -> str:
+        """在工作区文件中按正则表达式搜索内容。"""
+        if not isinstance(pattern, str) or not pattern:
+            return "Error: pattern must be a non-empty string"
+        if include is not None:
+            if isinstance(include, str):
+                include = [include]
+            if not isinstance(include, list) or not all(isinstance(item, str) for item in include):
+                return "Error: include must be an array of glob strings"
         try:
-            resolved_path = self._resolve_path(file_path)
-            if not resolved_path.exists():
-                return f"Error: File not found {resolved_path}"
-            
-            with open(resolved_path, 'r', encoding='utf-8') as f:
-                content = f.read()
-            
-            # Apply all edits in sequence
-            modified_content = content
-            edit_count = 0
-            
-            for i, edit in enumerate(edits, 1):
-                old_string = edit.get('old_string', '')
-                new_string = edit.get('new_string', '')
-                replace_all = edit.get('replace_all', False)
-                
-                if old_string not in modified_content:
-                    return f"Error: Edit #{i} could not find text '{old_string[:50]}...'"
-                
-                if old_string == new_string:
-                    return f"Error: Edit #{i} has identical old_string and new_string"
-                
-                if replace_all:
-                    count = modified_content.count(old_string)
-                    modified_content = modified_content.replace(old_string, new_string)
-                    edit_count += count
-                else:
-                    # Only replace first occurrence
-                    modified_content = modified_content.replace(old_string, new_string, 1)
-                    edit_count += 1
-            
-            # Write back
-            with open(resolved_path, 'w', encoding='utf-8') as f:
-                f.write(modified_content)
-            
-            return f"Success: Applied {len(edits)} edits, {edit_count} total replacements"
-            
-        except Exception as e:
-            return f"Failed to multi-edit: {e}"
-    
-    # ============================================================
-    # TODO-list 工具
-    # ============================================================
-    
+            flags = 0 if case_sensitive else re.IGNORECASE
+            regex = re.compile(pattern, flags)
+        except re.error as exc:
+            return f"Error: Invalid regular expression: {exc}"
+        try:
+            target = self._resolve_path(path or ".")
+        except ValueError as exc:
+            return f"Error: {exc}"
+        if not target.exists():
+            return f"Error: Search path does not exist: {path}"
+
+        files = []
+        if target.is_file():
+            files = [target]
+        elif target.is_dir():
+            for root, dirs, names in os.walk(target):
+                dirs[:] = sorted(directory for directory in dirs if directory != ".git")
+                for name in sorted(names):
+                    files.append(Path(root) / name)
+        else:
+            return f"Error: Search path is not a file or directory: {path}"
+
+        matches = []
+        truncated = False
+        for file_path in files:
+            if not file_path.is_file():
+                continue
+            try:
+                resolved = file_path.resolve()
+                resolved.relative_to(self.sandbox_dir)
+            except (OSError, ValueError):
+                continue
+            relative = resolved.relative_to(self.sandbox_dir).as_posix()
+            if not self._include_matches(relative, include):
+                continue
+            try:
+                raw = file_path.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw[:8192]:
+                continue
+            text = raw.decode("utf-8", errors="replace")
+            for line_number, line in enumerate(text.splitlines(), 1):
+                if not regex.search(line):
+                    continue
+                shown = line
+                if len(shown) > _GREP_MAX_LINE_CHARS:
+                    shown = shown[:_GREP_MAX_LINE_CHARS] + "…"
+                matches.append(f"{relative}:{line_number}: {shown}")
+                if len(matches) >= _GREP_MAX_MATCHES:
+                    truncated = True
+                    break
+            if truncated:
+                break
+
+        if not matches:
+            return f"No matches found for pattern '{pattern}'."
+        result = "\n".join(matches)
+        if truncated:
+            result += (
+                f"\n[Results truncated: showing first {_GREP_MAX_MATCHES} matches. "
+                "Narrow the pattern, path, or include filters.]"
+            )
+        return result
+
     def update_plan(self, plan: list, explanation: str = None) -> dict:
         """Updates the task plan with a list of steps and their statuses.
         
@@ -709,34 +692,18 @@ class BaseTools:
         }
     
     def _resolve_path(self, path: str) -> Path:
-        """解析路径（强制限制在沙盒目录内）
-        
-        Args:
-            path: 输入路径
-            
-        Returns:
-            解析后的 Path 对象（始终在沙盒内）
-        """
-        # 处理特殊路径符号
-        if path.startswith('/'):
-            # Unix风格的绝对路径，去掉前导斜杠，视为相对路径
-            path = path.lstrip('/')
-        elif path.startswith('~'):
-            # 家目录符号，映射到沙盒根目录
-            path = path.lstrip('~').lstrip('/')
-        
+        """解析工作区内的路径；相对路径基于工作目录，越界时抛出 ValueError。"""
+        if not isinstance(path, str) or not path:
+            raise ValueError("path must be a non-empty string")
+        if "\x00" in path:
+            raise ValueError("path must not contain a null byte")
         path_obj = Path(path)
-        
-        # 所有路径都相对于沙盒目录
-        resolved = (self.sandbox_dir / path_obj).resolve()
-        
-        # 安全检查：确保解析后的路径在沙盒内
+        resolved = path_obj.resolve() if path_obj.is_absolute() else (self.sandbox_dir / path_obj).resolve()
         try:
             resolved.relative_to(self.sandbox_dir)
-            return resolved
-        except ValueError:
-            # 如果路径试图逃出沙盒（如使用 ../..），强制返回沙盒根目录
-            return self.sandbox_dir
+        except ValueError as exc:
+            raise ValueError(f"Path is outside the workspace: {path}") from exc
+        return resolved
 
     # ============================================================
     # Skill 工具
