@@ -606,6 +606,12 @@ class UI:
                     result_preview += "..."
                 print(f"    {self.COLORS['dim']}⎿ {result_preview}{Style.RESET_ALL}")
 
+            elif chunk.chunk_type == ChunkType.COMPACT:
+                print(
+                    f"\n{self.COLORS['dim']}──────── 上下文压缩摘要 ────────{Style.RESET_ALL}\n"
+                    f"{self.COLORS['assistant_text']}{chunk.content}{Style.RESET_ALL}"
+                )
+
     # ==================== 模型选择界面 ====================
     def show_model_list(self, models: List[str]):
         """显示可用模型列表"""
@@ -796,6 +802,7 @@ class UI:
             ChunkType.ASSISTANT: ('PAW ', self.COLORS['assistant_text']),
             ChunkType.TOOL_CALL: ('CALL', self.COLORS['tool_name']),
             ChunkType.TOOL_RESULT: ('TOOL', self.COLORS['dim']),
+            ChunkType.COMPACT: ('SUM ', Fore.CYAN),
             ChunkType.SHELL: ('TERM', Fore.MAGENTA),
             ChunkType.THOUGHT: ('MIND', Fore.CYAN),
         }

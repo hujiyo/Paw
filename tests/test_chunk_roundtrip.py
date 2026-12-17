@@ -5,6 +5,7 @@ import unittest
 from datetime import datetime, timedelta
 
 from chunk_system import Chunk, ChunkManager, ChunkType
+from compaction import format_compact_summary
 
 
 TOOLS_SCHEMA = [
@@ -23,7 +24,7 @@ TOOLS_SCHEMA = [
 
 
 def build_full_manager() -> ChunkManager:
-    """构造包含全部 ChunkType 且每个语块字段都不同的管理器。"""
+    """构造包含主要 ChunkType 且每个语块字段都不同的管理器。"""
     manager = ChunkManager(max_tokens=4096, tools_schema=copy.deepcopy(TOOLS_SCHEMA))
     manager.add_system_prompt("你是测试助手。\n系统提示词需要完整保留。")
     manager.add_user_input("第一问\n带换行和 emoji 🙂")
@@ -90,7 +91,7 @@ class ChunkRoundTripTests(unittest.TestCase):
         self.assertEqual(len(restored.chunks), len(manager.chunks))
         self.assertEqual(
             {c.chunk_type for c in restored.chunks},
-            set(ChunkType) - {ChunkType.SHELL},
+            set(ChunkType) - {ChunkType.SHELL, ChunkType.COMPACT},
         )
         for original, loaded in zip(manager.chunks, restored.chunks):
             self.assertIsInstance(loaded, Chunk)
@@ -154,6 +155,128 @@ class ChunkRoundTripTests(unittest.TestCase):
         last_index = len(restored.chunks) - 1
         self.assertTrue(restored.delete_chunk(last_index))
         self.assertEqual(restored.current_tokens, sum(c.tokens for c in restored.chunks))
+
+    def test_compaction_hides_older_context_but_keeps_history(self):
+        manager = ChunkManager(max_tokens=4096)
+        manager.add_system_prompt("系统提示")
+        manager.add_user_input("旧问题")
+        manager.add_assistant_response("旧回答")
+        history_count = len(manager.chunks)
+
+        summary_chunk = manager.add_compact_summary(
+            "旧问题已处理，结论是继续。",
+            instructions="保留测试决定",
+            context_tokens_before=1234,
+        )
+
+        self.assertEqual(len(manager.chunks), history_count + 1)
+        self.assertEqual(summary_chunk.chunk_type, ChunkType.COMPACT)
+        self.assertEqual(summary_chunk.metadata["instructions"], "保留测试决定")
+        self.assertEqual(summary_chunk.metadata["context_tokens_before"], 1234)
+        self.assertEqual(
+            manager.get_context_for_llm(),
+            [
+                {"role": "system", "content": "系统提示"},
+                {
+                    "role": "user",
+                    "content": format_compact_summary("旧问题已处理，结论是继续。"),
+                },
+            ],
+        )
+        self.assertEqual(
+            manager.current_tokens,
+            sum(c.tokens for _, c in manager.get_active_chunks()),
+        )
+
+        manager.add_user_input("新问题")
+        manager.add_assistant_response("新回答")
+        messages = manager.get_context_for_llm()
+        self.assertEqual(messages[-2:], [
+            {"role": "user", "content": "新问题"},
+            {"role": "assistant", "content": "新回答"},
+        ])
+        self.assertEqual(
+            [chunk.content for _, chunk in manager.get_editable_chunks()],
+            ["新问题", "新回答"],
+        )
+
+        restored = ChunkManager.from_json(manager.to_json(), max_tokens=4096)
+        self.assertEqual(restored.get_context_for_llm(), messages)
+        self.assertEqual(restored.current_tokens, manager.current_tokens)
+        self.assertEqual(
+            sum(c.chunk_type == ChunkType.COMPACT for c in restored.chunks), 1
+        )
+
+    def test_compaction_boundary_is_immutable(self):
+        manager = ChunkManager(max_tokens=4096)
+        manager.add_system_prompt("系统")
+        manager.add_user_input("旧问题")
+        summary = manager.add_compact_summary("摘要")
+        boundary = manager.chunks.index(summary)
+
+        self.assertFalse(manager.delete_chunk(boundary))
+        self.assertFalse(manager.edit_chunk_content(boundary, "改写摘要"))
+        self.assertEqual(manager.delete_chunks_from(boundary), 0)
+        self.assertFalse(manager.delete_chunk(1))
+        self.assertFalse(manager.edit_chunk_content(1, "改写旧问题"))
+        self.assertEqual(manager.get_context_for_llm()[-1], {
+            "role": "user",
+            "content": format_compact_summary("摘要"),
+        })
+
+    def test_latest_compaction_summary_is_the_only_active_summary(self):
+        manager = ChunkManager(max_tokens=4096)
+        manager.add_system_prompt("系统")
+        manager.add_user_input("第一问")
+        manager.add_compact_summary("第一份摘要")
+        manager.add_user_input("第二问")
+        manager.add_compact_summary("第二份摘要")
+
+        active = [chunk for _, chunk in manager.get_active_chunks()]
+        messages = manager.get_context_for_llm()
+
+        self.assertEqual(len(active), 2)
+        self.assertEqual(active[1].content, "第二份摘要")
+        self.assertEqual(messages[-1]["content"], format_compact_summary("第二份摘要"))
+        self.assertNotIn("第一份摘要", "\n".join(
+            str(message.get("content", "")) for message in messages
+        ))
+
+    def test_delete_active_assistant_removes_matching_tool_result_only(self):
+        manager = ChunkManager(max_tokens=4096)
+        manager.add_system_prompt("系统")
+        manager.add_user_input("问题")
+        manager.add_assistant_response(
+            "调用工具",
+            tool_calls=[
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "demo", "arguments": "{}"},
+                }
+            ],
+        )
+        manager.add_tool_result("结果", tool_call_id="call_1", tool_name="demo")
+        manager.add_assistant_response("终点")
+        manager.add_user_input("下一问")
+        manager.add_assistant_response("下个终点")
+
+        assistant_index = next(
+            index
+            for index, chunk in enumerate(manager.chunks)
+            if chunk.chunk_type == ChunkType.ASSISTANT
+            and chunk.content == "调用工具"
+        )
+        self.assertTrue(manager.delete_chunk(assistant_index))
+
+        messages = manager.get_context_for_llm()
+        self.assertEqual(
+            [message["content"] for message in messages],
+            ["系统", "问题", "终点", "下一问", "下个终点"],
+        )
+        self.assertEqual(manager.current_tokens, sum(
+            chunk.tokens for _, chunk in manager.get_active_chunks()
+        ))
 
     def test_from_json_handles_legacy_missing_tokens_and_empty_list(self):
         timestamp = "2026-01-02T03:04:05.123456"

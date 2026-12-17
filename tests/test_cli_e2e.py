@@ -196,6 +196,100 @@ class CliHarnessE2ETests(unittest.TestCase):
             self.assertIn("还没有保存的会话", out)
         self.assertEqual(store.list_sessions(), [])
 
+    def test_compact_replaces_model_context_and_persists_summary(self):
+        turns = [
+            {"content": "first reply"},
+            {"content": STATUS_JSON},
+            {"content": "compressed handoff summary"},
+            {"content": "second reply"},
+            {"content": STATUS_JSON},
+        ]
+        with FakeLLMServer(turns) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "first question\n/compact 保留测试决定\nsecond question\n/exit\n",
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("[压缩] 上下文已压缩", out)
+            self.assertIn("上下文压缩摘要", out)
+            self.assertIn("compressed handoff summary", out)
+            self.assertGreaterEqual(len(server.requests), 4)
+
+            compact_request = server.requests[2]
+            compact_body = compact_request["body"]
+            self.assertFalse(compact_body["stream"])
+            self.assertNotIn("tools", compact_body)
+            compact_messages = compact_body["messages"]
+            self.assertEqual(compact_messages[0]["role"], "system")
+            self.assertIn("只输出摘要正文", compact_messages[0]["content"])
+            compact_text = "\n".join(
+                str(message.get("content") or "") for message in compact_messages
+            )
+            self.assertIn("保留测试决定", compact_text)
+            self.assertIn("first question", compact_text)
+            self.assertIn("first reply", compact_text)
+
+            next_messages = server.requests[3]["body"]["messages"]
+            next_text = "\n".join(
+                str(message.get("content") or "") for message in next_messages
+            )
+            self.assertNotIn("first question", next_text)
+            self.assertNotIn("first reply", next_text)
+            self.assertIn("compressed handoff summary", next_text)
+            self.assertIn("second question", next_text)
+            self.assertIn("本次会话从一段已压缩的上下文继续", next_text)
+
+        store = self.session_store()
+        sessions = store.list_sessions()
+        self.assertEqual(len(sessions), 1)
+        record = store.load(sessions[0]["session_id"])
+        summary_chunks = [
+            chunk for chunk in record.chunks if chunk["type"] == "compact_summary"
+        ]
+        self.assertEqual(len(summary_chunks), 1)
+        self.assertEqual(summary_chunks[0]["content"], "compressed handoff summary")
+        self.assertIn(
+            "保留测试决定",
+            summary_chunks[0].get("metadata", {}).get("instructions", ""),
+        )
+        self.assertEqual(record.title, "first question")
+        self.assertEqual(record.turn_count, 2)
+
+    def test_failed_compact_leaves_active_context_unchanged(self):
+        turns = [
+            {"content": "first reply"},
+            {"content": STATUS_JSON},
+            {"status": 400, "content": "bad request"},
+            {"content": "after failure reply"},
+            {"content": STATUS_JSON},
+        ]
+        with FakeLLMServer(turns) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "first question\n/compact\nsecond question\n/exit\n",
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("API错误 [400]", out)
+            self.assertNotIn("[压缩] 上下文已压缩", out)
+            self.assertGreaterEqual(len(server.requests), 4)
+
+            messages = server.requests[3]["body"]["messages"]
+            text = "\n".join(
+                str(message.get("content") or "") for message in messages
+            )
+            self.assertIn("first question", text)
+            self.assertIn("first reply", text)
+            self.assertIn("second question", text)
+            self.assertNotIn("本次会话从一段已压缩的上下文继续", text)
+
+        store = self.session_store()
+        sessions = store.list_sessions()
+        self.assertEqual(len(sessions), 1)
+        record = store.load(sessions[0]["session_id"])
+        self.assertNotIn(
+            "compact_summary", [chunk["type"] for chunk in record.chunks]
+        )
+
     def test_retry_continue_and_new_session(self):
         turns = [
             {"content": "first answer"},

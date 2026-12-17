@@ -48,6 +48,7 @@ class LLMResponse:
     raw: Optional[Dict[str, Any]] = field(default=None, repr=False)
     reasoning: Optional[str] = None
     usage: Optional[Usage] = None
+    error_kind: Optional[str] = None
 
     @property
     def is_error(self) -> bool:
@@ -166,7 +167,11 @@ class LLMClient:
                 message = f"网络请求失败: {exc.message}"
             else:
                 message = f"API错误: {exc.message}"
-            return LLMResponse(content=message, finish_reason="error")
+            return LLMResponse(
+                content=message,
+                finish_reason="error",
+                error_kind=exc.kind,
+            )
 
         return self._to_response(result)
 

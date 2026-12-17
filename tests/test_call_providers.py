@@ -684,6 +684,7 @@ class ProviderFacadeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(response.is_error)
         self.assertFalse(response.has_tool_calls)
         self.assertEqual(response.finish_reason, "error")
+        self.assertEqual(response.error_kind, "auth")
         self.assertIn("API错误 [401]", response.content)
         self.assertIn("鉴权失败", response.content)
         self.assertIsNone(response.tool_calls)
@@ -694,11 +695,13 @@ class ProviderFacadeTests(unittest.IsolatedAsyncioTestCase):
             response = await client.chat(MESSAGES)
         self.assertTrue(response.is_error)
         self.assertEqual(response.content, "网络请求失败: 模型请求超时（5 秒）")
+        self.assertEqual(response.error_kind, "network")
 
         with await raise_error(ProviderLLMError("模型返回缺少 choices", kind="upstream")):
             response = await client.chat(MESSAGES)
         self.assertTrue(response.is_error)
         self.assertEqual(response.content, "API错误: 模型返回缺少 choices")
+        self.assertEqual(response.error_kind, "upstream")
 
         with await raise_error(RuntimeError("unexpected boom")):
             with self.assertRaises(RuntimeError) as ctx:

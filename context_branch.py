@@ -201,7 +201,7 @@ class ContextBranch:
         lines = []
         total_tokens = 0
         
-        for i, chunk in enumerate(self.main_chunk_manager.chunks):
+        for i, chunk in self.main_chunk_manager.get_active_chunks():
             if chunk.chunk_type == ChunkType.SYSTEM:
                 continue
             
@@ -240,7 +240,7 @@ class ContextBranch:
         chunks_info = []
         total_tokens = 0
         
-        for i, chunk in enumerate(self.main_chunk_manager.chunks):
+        for i, chunk in self.main_chunk_manager.get_active_chunks():
             # 跳过系统提示词（不可编辑）
             if chunk.chunk_type == ChunkType.SYSTEM:
                 continue
@@ -280,6 +280,11 @@ class ContextBranch:
         if index < 0 or index >= len(self.main_chunk_manager.chunks):
             return {"error": f"索引 {index} 超出范围"}
         
+        active_indices = {
+            i for i, _ in self.main_chunk_manager.get_active_chunks()
+        }
+        if index not in active_indices:
+            return {"error": f"索引 {index} 不在当前活动上下文中"}
         chunk = self.main_chunk_manager.chunks[index]
         
         return {
@@ -309,11 +314,14 @@ class ContextBranch:
             操作结果
         """
         # 验证索引
+        active_indices = {
+            i for i, _ in self.main_chunk_manager.get_active_chunks()
+        }
         valid_indices = []
         for idx in sorted(indices):
-            if 0 <= idx < len(self.main_chunk_manager.chunks):
+            if idx in active_indices:
                 chunk = self.main_chunk_manager.chunks[idx]
-                if chunk.chunk_type != ChunkType.SYSTEM:
+                if chunk.chunk_type not in (ChunkType.SYSTEM, ChunkType.COMPACT):
                     valid_indices.append(idx)
         
         if not valid_indices:
@@ -353,11 +361,14 @@ class ContextBranch:
         Returns:
             操作结果
         """
+        active_indices = {
+            i for i, _ in self.main_chunk_manager.get_active_chunks()
+        }
         valid_indices = []
         for idx in sorted(indices, reverse=True):
-            if 0 <= idx < len(self.main_chunk_manager.chunks):
+            if idx in active_indices:
                 chunk = self.main_chunk_manager.chunks[idx]
-                if chunk.chunk_type != ChunkType.SYSTEM:
+                if chunk.chunk_type not in (ChunkType.SYSTEM, ChunkType.COMPACT):
                     valid_indices.append(idx)
         
         if not valid_indices:
@@ -394,12 +405,15 @@ class ContextBranch:
         Returns:
             操作结果
         """
-        if index < 0 or index >= len(self.main_chunk_manager.chunks):
+        active_indices = {
+            i for i, _ in self.main_chunk_manager.get_active_chunks()
+        }
+        if index not in active_indices:
             return {"success": False, "error": f"索引 {index} 超出范围"}
         
         chunk = self.main_chunk_manager.chunks[index]
-        if chunk.chunk_type == ChunkType.SYSTEM:
-            return {"success": False, "error": "不能编辑系统提示词"}
+        if chunk.chunk_type in (ChunkType.SYSTEM, ChunkType.COMPACT):
+            return {"success": False, "error": "不能编辑系统提示词或压缩摘要"}
         
         operation = EditOperation(
             operation="rewrite",
@@ -457,8 +471,11 @@ class ContextBranch:
             preview["operations"].append(op_preview)
         
         # 估算token变化
-        current_tokens = sum(c.tokens for c in self.main_chunk_manager.chunks 
-                            if c.chunk_type != ChunkType.SYSTEM)
+        current_tokens = sum(
+            c.tokens
+            for _, c in self.main_chunk_manager.get_active_chunks()
+            if c.chunk_type != ChunkType.SYSTEM
+        )
         estimated_new_tokens = self._estimate_new_tokens()
         
         preview["token_change"] = {
@@ -483,8 +500,13 @@ class ContextBranch:
             return {"success": False, "error": "修改已提交，不能重复提交"}
         
         # 记录修改前状态
-        before_tokens = sum(c.tokens for c in self.main_chunk_manager.chunks)
-        before_count = len(self.main_chunk_manager.chunks)
+        active_before = [
+            c
+            for _, c in self.main_chunk_manager.get_active_chunks()
+            if c.chunk_type != ChunkType.SYSTEM
+        ]
+        before_tokens = sum(c.tokens for c in active_before)
+        before_count = len(active_before)
         
         # 按类型分组处理（需要按特定顺序执行）
         # 1. 先处理重写
@@ -527,8 +549,13 @@ class ContextBranch:
                         self.main_chunk_manager.delete_chunk(idx)
             
             # 记录修改后状态
-            after_tokens = sum(c.tokens for c in self.main_chunk_manager.chunks)
-            after_count = len(self.main_chunk_manager.chunks)
+            active_after = [
+                c
+                for _, c in self.main_chunk_manager.get_active_chunks()
+                if c.chunk_type != ChunkType.SYSTEM
+            ]
+            after_tokens = sum(c.tokens for c in active_after)
+            after_count = len(active_after)
             
             self.changes_committed = True
             self.pending_changes = []
@@ -604,8 +631,11 @@ class ContextBranch:
     def _estimate_new_tokens(self) -> int:
         """估算修改后的token数"""
         # 简单估算：当前tokens - 删除的 + 新增的
-        current = sum(c.tokens for c in self.main_chunk_manager.chunks 
-                     if c.chunk_type != ChunkType.SYSTEM)
+        current = sum(
+            c.tokens
+            for _, c in self.main_chunk_manager.get_active_chunks()
+            if c.chunk_type != ChunkType.SYSTEM
+        )
         
         removed = 0
         added = 0
@@ -696,8 +726,11 @@ class ContextBranchManager:
             return True, BranchTrigger.TOKEN_THRESHOLD
         
         # 检查对话轮数
-        user_turns = sum(1 for c in self.main_chunk_manager.chunks 
-                        if c.chunk_type == ChunkType.USER)
+        user_turns = sum(
+            1
+            for _, c in self.main_chunk_manager.get_active_chunks()
+            if c.chunk_type == ChunkType.USER
+        )
         
         if user_turns >= self.turn_threshold:
             return True, BranchTrigger.TURN_COUNT

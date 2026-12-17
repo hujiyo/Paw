@@ -11,6 +11,8 @@ from enum import Enum
 import copy
 from colorama import Fore, Style
 
+from compaction import format_compact_summary
+
 
 class ChunkType(Enum):
     """语块类型枚举"""
@@ -20,6 +22,7 @@ class ChunkType(Enum):
     THOUGHT = "thought"        # AI内部思考
     TOOL_CALL = "tool_call"    # 工具调用
     TOOL_RESULT = "tool_result"  # 工具结果
+    COMPACT = "compact_summary"  # 上下文压缩摘要，同时标记新的上下文起点
     SHELL = "shell"            # 旧会话中遗留的终端快照；不再生成，也不进入模型上下文
 
 
@@ -50,6 +53,7 @@ class Chunk:
             ChunkType.THOUGHT: Fore.CYAN,     # 内部思考 - 青色
             ChunkType.TOOL_CALL: Fore.CYAN,       # 工具调用 - 青色
             ChunkType.TOOL_RESULT: Fore.YELLOW,   # 工具结果 - 黄色
+            ChunkType.COMPACT: Fore.CYAN,         # 上下文压缩摘要 - 青色
             ChunkType.SHELL: Fore.MAGENTA,        # Shell输出 - 紫色
         }
         
@@ -154,6 +158,32 @@ class ChunkManager:
         tools_json = json.dumps(self.tools_schema, ensure_ascii=False)
         # 粗略估算：4个字符约1个token
         return len(tools_json) // 4
+
+    def _last_compaction_index(self) -> int:
+        """返回最近一次压缩摘要的位置；没有压缩时为 -1。"""
+        for index in range(len(self.chunks) - 1, -1, -1):
+            if self.chunks[index].chunk_type == ChunkType.COMPACT:
+                return index
+        return -1
+
+    def get_active_chunks(self) -> List[Tuple[int, "Chunk"]]:
+        """返回模型可见的活动语块及其真实索引。
+
+        系统提示词始终参与请求；普通消息只保留最近一次压缩摘要之后的部分。
+        更早的语块仍留在 chunks 中，作为会话历史，不再进入模型上下文。
+        """
+        boundary = self._last_compaction_index()
+        return [
+            (index, chunk)
+            for index, chunk in enumerate(self.chunks)
+            if chunk.chunk_type == ChunkType.SYSTEM or index >= boundary
+        ]
+
+    def _recalculate_tokens(self) -> None:
+        """按活动语块重新计算消息 token 数。"""
+        self.current_tokens = sum(
+            chunk.tokens for _, chunk in self.get_active_chunks()
+        )
     
     def add_chunk(self, content: str, chunk_type: ChunkType, 
                   metadata: Optional[Dict[str, Any]] = None) -> Chunk:
@@ -180,11 +210,10 @@ class ChunkManager:
         """更新最近的系统提示词内容"""
         for chunk in reversed(self.chunks):
             if chunk.chunk_type == ChunkType.SYSTEM:
-                old_tokens = chunk.tokens
                 chunk.content = prompt
                 chunk.tokens = 0
                 chunk.estimate_tokens()
-                self.current_tokens += chunk.tokens - old_tokens
+                self._recalculate_tokens()
                 return chunk
         return self.add_system_prompt(prompt)
     
@@ -236,6 +265,27 @@ class ChunkManager:
             self._enforce_max_call_pairs(tool_name, max_call_pairs)
         
         return chunk
+
+    def add_compact_summary(
+        self,
+        summary: str,
+        *,
+        instructions: Optional[str] = None,
+        context_tokens_before: int = 0,
+    ) -> Chunk:
+        """追加一个压缩摘要；此前的普通语块从模型上下文中退出。"""
+        cleaned = summary.strip()
+        if not cleaned:
+            raise ValueError("压缩摘要不能为空")
+
+        metadata: Dict[str, Any] = {
+            "context_tokens_before": int(context_tokens_before),
+        }
+        if instructions and instructions.strip():
+            metadata["instructions"] = instructions.strip()
+        chunk = self.add_chunk(cleaned, ChunkType.COMPACT, metadata=metadata)
+        self._recalculate_tokens()
+        return chunk
     
     def _enforce_max_call_pairs(self, tool_name: str, max_pairs: int):
         """
@@ -244,8 +294,11 @@ class ChunkManager:
         删除最旧的 (tool_call + tool_result) 配对，直到数量 <= max_pairs
         """
         # 1. 找出该工具的所有 tool_result 及其 tool_call_id
+        boundary = self._last_compaction_index()
         tool_results = []
         for i, chunk in enumerate(self.chunks):
+            if i < boundary:
+                continue
             if (chunk.chunk_type == ChunkType.TOOL_RESULT and 
                 chunk.metadata.get('name') == tool_name):
                 tool_results.append({
@@ -264,6 +317,7 @@ class ChunkManager:
             
             # 删除 tool_result chunk
             self._remove_chunk_by_tool_call_id(tool_call_id)
+        self._recalculate_tokens()
     
     def _remove_tool_call_by_id(self, tool_call_id: str):
         """
@@ -271,7 +325,9 @@ class ChunkManager:
         
         如果 assistant 消息的 tool_calls 变空，则删除整个 assistant 消息
         """
-        for i, chunk in enumerate(self.chunks):
+        boundary = self._last_compaction_index()
+        for i in range(max(boundary, 0), len(self.chunks)):
+            chunk = self.chunks[i]
             if chunk.chunk_type == ChunkType.ASSISTANT and 'tool_calls' in chunk.metadata:
                 tool_calls = chunk.metadata['tool_calls']
                 # 找到并移除匹配的 tool_call
@@ -281,7 +337,6 @@ class ChunkManager:
                     # 找到了，更新或删除
                     if len(new_tool_calls) == 0 and not chunk.content:
                         # tool_calls 为空且无文本内容，删除整个 assistant chunk
-                        self.current_tokens -= chunk.tokens
                         self.chunks.pop(i)
                     else:
                         # 还有其他 tool_calls 或有文本内容，只更新
@@ -290,10 +345,11 @@ class ChunkManager:
     
     def _remove_chunk_by_tool_call_id(self, tool_call_id: str):
         """删除指定 tool_call_id 的 tool_result chunk"""
-        for i, chunk in enumerate(self.chunks):
+        boundary = self._last_compaction_index()
+        for i in range(max(boundary, 0), len(self.chunks)):
+            chunk = self.chunks[i]
             if (chunk.chunk_type == ChunkType.TOOL_RESULT and 
                 chunk.metadata.get('tool_call_id') == tool_call_id):
-                self.current_tokens -= chunk.tokens
                 self.chunks.pop(i)
                 return
     
@@ -308,8 +364,14 @@ class ChunkManager:
         
         # 不再合并，而是逐个处理以保持tool_calls结构
         current_system_content = []
-        
-        for chunk in self.chunks:
+        boundary = self._last_compaction_index()
+
+        for index, chunk in enumerate(self.chunks):
+            # 压缩边界之前的普通语块只留作历史，不再发送给模型；
+            # 系统提示词始终属于请求的一部分。
+            if index < boundary and chunk.chunk_type != ChunkType.SYSTEM:
+                continue
+
             # 跳过思考语块和工具调用语块
             if chunk.chunk_type in [ChunkType.THOUGHT, ChunkType.TOOL_CALL, ChunkType.SHELL]:
                 continue
@@ -357,6 +419,13 @@ class ChunkManager:
                 if 'name' in chunk.metadata:
                     msg['name'] = chunk.metadata['name']
                 messages.append(msg)
+
+            # 压缩摘要：以明确标记的用户消息发送，避免伪装成助手或工具结果
+            elif chunk.chunk_type == ChunkType.COMPACT:
+                messages.append({
+                    "role": "user",
+                    "content": format_compact_summary(chunk.content),
+                })
             
         # 添加剩余的系统内容
         if current_system_content:
@@ -542,20 +611,22 @@ class ChunkManager:
         """清空上下文（保留系统提示词）"""
         system_chunks = [c for c in self.chunks if c.chunk_type == ChunkType.SYSTEM]
         self.chunks = system_chunks
-        self.current_tokens = sum(c.tokens for c in system_chunks)
+        self._recalculate_tokens()
     
     # ==================== 对话编辑功能 ====================
     
     def get_editable_chunks(self) -> List[Tuple[int, 'Chunk']]:
-        """获取可编辑的语块列表（排除系统提示词）
+        """获取当前活动上下文中可由用户手动编辑的语块。
+
+        系统提示词和压缩摘要不可编辑。压缩摘要同时是活动上下文的边界，
+        删除它会让更早的历史重新生效，因此不把它暴露为可删除语块。
         
         Returns:
             [(index, chunk), ...] 列表，index 是在 self.chunks 中的真实索引
         """
         editable = []
-        for i, chunk in enumerate(self.chunks):
-            # 排除系统提示词（注入内容，不应该被用户编辑）
-            if chunk.chunk_type != ChunkType.SYSTEM:
+        for i, chunk in self.get_active_chunks():
+            if chunk.chunk_type not in (ChunkType.SYSTEM, ChunkType.COMPACT):
                 editable.append((i, chunk))
         return editable
     
@@ -576,29 +647,36 @@ class ChunkManager:
         """
         if 0 <= index < len(self.chunks):
             chunk = self.chunks[index]
-            # 不允许删除系统提示词
-            if chunk.chunk_type == ChunkType.SYSTEM:
+            boundary = self._last_compaction_index()
+            if chunk.chunk_type in (ChunkType.SYSTEM, ChunkType.COMPACT):
+                return False
+            if boundary != -1 and index < boundary:
                 return False
             
             # 如果是 assistant 消息且有 tool_calls，需要同时删除对应的 tool_result
+            tool_call_ids = []
             if chunk.chunk_type == ChunkType.ASSISTANT and 'tool_calls' in chunk.metadata:
                 tool_call_ids = [tc.get('id') for tc in chunk.metadata['tool_calls']]
-                # 删除对应的 tool_result
-                self.chunks = [
-                    c for c in self.chunks 
-                    if not (c.chunk_type == ChunkType.TOOL_RESULT and 
-                           c.metadata.get('tool_call_id') in tool_call_ids)
-                ]
             
             # 如果是 tool_result，需要从对应的 assistant 消息中移除 tool_call
+            tool_call_id = None
             if chunk.chunk_type == ChunkType.TOOL_RESULT:
                 tool_call_id = chunk.metadata.get('tool_call_id')
-                if tool_call_id:
-                    self._remove_tool_call_by_id(tool_call_id)
             
             # 删除语块
-            self.current_tokens -= chunk.tokens
-            self.chunks = [c for i, c in enumerate(self.chunks) if i != index]
+            self.chunks.pop(index)
+            if tool_call_ids:
+                self.chunks = [
+                    c for i, c in enumerate(self.chunks)
+                    if not (
+                        i >= boundary
+                        and c.chunk_type == ChunkType.TOOL_RESULT
+                        and c.metadata.get('tool_call_id') in tool_call_ids
+                    )
+                ]
+            if tool_call_id:
+                self._remove_tool_call_by_id(tool_call_id)
+            self._recalculate_tokens()
             return True
         return False
     
@@ -614,17 +692,18 @@ class ChunkManager:
         if index < 0 or index >= len(self.chunks):
             return 0
         
-        # 不允许删除系统提示词
+        # 不允许删除系统提示词，也不允许跨过压缩边界删除摘要和旧历史
         if self.chunks[index].chunk_type == ChunkType.SYSTEM:
             return 0
+        boundary = self._last_compaction_index()
+        if boundary != -1 and index <= boundary:
+            return 0
         
-        # 计算要删除的 token 数
-        deleted_tokens = sum(c.tokens for c in self.chunks[index:])
         deleted_count = len(self.chunks) - index
         
         # 截断
         self.chunks = self.chunks[:index]
-        self.current_tokens -= deleted_tokens
+        self._recalculate_tokens()
         
         return deleted_count
     
@@ -640,16 +719,17 @@ class ChunkManager:
         """
         if 0 <= index < len(self.chunks):
             chunk = self.chunks[index]
-            # 不允许编辑系统提示词
-            if chunk.chunk_type == ChunkType.SYSTEM:
+            boundary = self._last_compaction_index()
+            if chunk.chunk_type in (ChunkType.SYSTEM, ChunkType.COMPACT):
+                return False
+            if boundary != -1 and index < boundary:
                 return False
             
             # 更新内容和 token 数
-            old_tokens = chunk.tokens
             chunk.content = new_content
             chunk.tokens = 0
             chunk.estimate_tokens()
-            self.current_tokens += chunk.tokens - old_tokens
+            self._recalculate_tokens()
             
             return True
         return False
@@ -701,6 +781,6 @@ class ChunkManager:
         manager.chunks = [
             _chunk_from_json(item, index) for index, item in enumerate(data)
         ]
-        manager.current_tokens = sum(chunk.tokens for chunk in manager.chunks)
+        manager._recalculate_tokens()
         manager.tools_tokens = manager._estimate_tools_tokens()
         return manager

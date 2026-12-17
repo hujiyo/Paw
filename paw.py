@@ -39,6 +39,7 @@ from prompts import SystemPrompts, UIPrompts, ToolPrompts
 from ui import UI
 from branch_executor import AutoContextManager
 from call import LLMClient, LLMConfig
+from compaction import CompactionError, summarize_conversation
 from config_utils import resolve_api_key
 from mode_prompts import get_mode_prompt, list_modes_with_meta, normalize_mode
 from session_store import EmptySessionError, SessionStore, has_valid_user_message
@@ -351,7 +352,7 @@ class Paw:
         self.ui.print_dim(
             f"[状态] 模型: {self.model} | 模式: {self.current_mode} | "
             f"上下文: {usage.total}/{usage.budget} tokens | "
-            f"语块: {len(self.chunk_manager.chunks)}"
+            f"活动语块: {len(self.chunk_manager.get_active_chunks())}"
         )
 
     def _get_context_usage(self):
@@ -364,6 +365,44 @@ class Paw:
 
     def _show_context_usage(self) -> None:
         self.ui.show_context_usage(self._get_context_usage())
+
+    async def _compact_context(self, instructions: Optional[str] = None) -> bool:
+        """用一次无工具摘要替换当前模型可见的对话上下文。"""
+        conversation = [
+            message
+            for message in self.chunk_manager.get_context_for_llm()
+            if message.get("role") != "system"
+        ]
+        if not conversation:
+            self.ui.print_dim("[压缩] 当前没有可压缩的对话")
+            return False
+
+        self.ui.print_dim("[压缩] 正在生成上下文摘要...")
+        try:
+            summary = await summarize_conversation(
+                self.llm, conversation, instructions
+            )
+        except CompactionError as exc:
+            self.ui.print_error(f"[压缩] {exc}")
+            return False
+
+        before = self._get_context_usage()
+        self.chunk_manager.add_compact_summary(
+            summary,
+            instructions=instructions,
+            context_tokens_before=before.total,
+        )
+        after = self._get_context_usage()
+        self._persist_session()
+        self.ui.refresh_conversation_history(
+            self.chunk_manager.chunks,
+            self.model,
+            self.autostatus.current_state if self.autostatus else None,
+        )
+        self.ui.print_dim(
+            f"[压缩] 上下文已压缩: {before.total} → {after.total} tokens"
+        )
+        return True
 
     def _handle_sigint(self, signum, frame) -> None:
         """生成中把 Ctrl+C 转为当前轮次的停止请求；空闲时取消输入。"""
@@ -856,7 +895,10 @@ class Paw:
         pending = {call_id for call_id in pending_ids if call_id}
         if not pending:
             return
-        for chunk in reversed(self.chunk_manager.chunks):
+        active_chunks = [
+            chunk for _, chunk in self.chunk_manager.get_active_chunks()
+        ]
+        for chunk in reversed(active_chunks):
             if chunk.chunk_type != ChunkType.ASSISTANT:
                 continue
             calls = chunk.metadata.get("tool_calls")
@@ -873,7 +915,7 @@ class Paw:
         """重试指定用户轮次（从 0 开始），默认最后一轮。"""
         turns = [
             (index, chunk)
-            for index, chunk in enumerate(self.chunk_manager.chunks)
+            for index, chunk in self.chunk_manager.get_active_chunks()
             if chunk.chunk_type == ChunkType.USER
             and chunk.content.strip()
             and not chunk.content.startswith("[系统")
@@ -1404,6 +1446,17 @@ class Paw:
                         self.ui.print_dim(f"[会话] 已保存 {meta['session_id']}: {meta['title']}")
                     else:
                         self.ui.print_dim("[会话] 没有可保存的对话内容")
+                    continue
+
+                if user_input == '/compact' or user_input.startswith('/compact '):
+                    parts = user_input.split(maxsplit=1)
+                    instructions = parts[1].strip() if len(parts) > 1 else None
+                    self._turn_active = True
+                    try:
+                        await self._compact_context(instructions)
+                    finally:
+                        self._turn_active = False
+                    self._stop_requested = False
                     continue
                 
                 context_parts = user_input.split()

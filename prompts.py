@@ -216,7 +216,7 @@ class UIPrompts:
         return (
             "Commands: /help /status /clear /new /sessions /load /delete-session /rename /save "
             "/mode /model /chunks /messages /retry /continue /edit "
-            "/context /ctx /context auto-edit /context stats /exit"
+            "/compact /context /ctx /context auto-edit /context stats /exit"
         )
     
     @staticmethod

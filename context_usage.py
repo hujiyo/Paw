@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Tuple
 
 from chunk_system import ChunkManager, ChunkType
+from compaction import format_compact_summary
 from core.tokens import DEFAULT_COUNTER, count_json, count_text
 
 
@@ -61,7 +62,7 @@ def build_context_usage(
 
     conversation_tokens = 0
     tool_result_tokens = 0
-    for chunk in chunk_manager.chunks:
+    for _, chunk in chunk_manager.get_active_chunks():
         if chunk.chunk_type == ChunkType.USER:
             conversation_tokens += count_text(chunk.content)
         elif chunk.chunk_type == ChunkType.ASSISTANT:
@@ -71,6 +72,8 @@ def build_context_usage(
                 conversation_tokens += count_json(tool_calls)
         elif chunk.chunk_type == ChunkType.TOOL_RESULT:
             tool_result_tokens += count_text(chunk.content)
+        elif chunk.chunk_type == ChunkType.COMPACT:
+            conversation_tokens += count_text(format_compact_summary(chunk.content))
 
     tokens_by_key = {
         "system": system_tokens,

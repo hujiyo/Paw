@@ -1,6 +1,7 @@
 import unittest
 
 from chunk_system import Chunk, ChunkManager, ChunkType
+from compaction import format_compact_summary
 from context_usage import build_context_usage
 from core.tokens import DEFAULT_COUNTER, count_json, count_text
 
@@ -105,6 +106,33 @@ class ContextUsageTests(unittest.TestCase):
             DEFAULT_COUNTER.count("上下文已经超过预算"),
         )
         self.assertNotEqual(before, self.tokens(calibrated)["conversation"])
+
+    def test_compaction_summary_replaces_archived_messages(self):
+        summary = "这段摘要替代之前的对话。"
+        manager = ChunkManager(max_tokens=10000, tools_schema=TOOLS_SCHEMA)
+        manager.add_system_prompt("系统提示")
+        manager.add_user_input("很长的旧问题")
+        manager.add_assistant_response("很长的旧回答")
+        manager.add_tool_result("旧工具结果", tool_call_id="call_1", tool_name="demo")
+        manager.add_compact_summary(summary)
+        manager.add_user_input("新问题")
+
+        usage = build_context_usage(manager, "demo-model")
+        tokens = self.tokens(usage)
+
+        self.assertEqual(
+            tokens["conversation"],
+            count_text(format_compact_summary(summary)) + count_text("新问题"),
+        )
+        self.assertEqual(tokens["tool_results"], 0)
+        self.assertEqual(
+            usage.total,
+            tokens["system"] + tokens["tools"] + tokens["conversation"],
+        )
+        self.assertEqual(
+            manager.current_tokens,
+            sum(chunk.tokens for _, chunk in manager.get_active_chunks()),
+        )
 
 
 if __name__ == "__main__":
