@@ -714,8 +714,7 @@ class MemoryManager:
     def _load_recall_config(self, recall: Optional[Any] = None):
         """加载回忆配置。
 
-        配置来源只有一个：AppConfig.recall。不再去读工作区的 config.yaml，
-        否则设置界面的改动不会生效。
+        配置来源只有一个：AppConfig.recall。
         """
         self._recall_enabled = True
         self._recall_threshold = _DEFAULT_RECALL_THRESHOLD
@@ -1088,5 +1087,4 @@ class MemoryManager:
     def get_memory_prompt(self) -> str:
         """兼容旧接口"""
         return self.get_rules_prompt() #规则注入
-
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Paw 后端入口。
+"""Paw 终端入口。
 
-启动顺序：解析参数 → 建立传输层 → 建立应用层 → 并发运行服务与输入循环。
+启动顺序：解析参数 → 读取配置 → 建立应用与终端 → 进入交互循环 → 退出时落盘。
 """
 
 import argparse
@@ -10,6 +10,11 @@ import asyncio
 import os
 import sys
 from pathlib import Path
+
+# embeddable Python 通过 ._pth 启动时不会把脚本目录加入 sys.path
+BACKEND_DIR = Path(__file__).resolve().parent
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
 
 # Windows 控制台 UTF-8 兼容
 if sys.platform == "win32":
@@ -20,39 +25,48 @@ if sys.platform == "win32":
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Paw - 桌面 AI Agent 后端")
+    parser = argparse.ArgumentParser(description="Paw - 终端 AI Agent")
     parser.add_argument("workspace", nargs="?", default=None, help="工作目录（默认取配置 workspace.home_dir，否则用户主目录）")
-    parser.add_argument("--host", "-H", default="127.0.0.1")
-    parser.add_argument("--port", "-p", type=int, default=8081)
     return parser.parse_args()
 
 
 async def main() -> None:
     args = _parse_args()
 
-    from core.config import load_config
+    from core.config import config_path, load_config
+
+    path = config_path()
+    if not path.exists():
+        example = Path(__file__).resolve().parent / "config.example.yaml"
+        print(f"[配置] 未找到 {path}")
+        print(f"       请先将 {example} 复制为该文件并填写 API 密钥；也可用 PAW_CONFIG_DIR 指定其他目录。")
+    try:
+        config = load_config()
+    except ValueError as e:
+        print(f"[配置] {e}", file=sys.stderr)
+        raise SystemExit(1)
 
     if args.workspace:
-        workspace_dir = args.workspace
+        workspace_dir = Path(args.workspace).expanduser()
     else:
-        configured_home = load_config().workspace.home_dir
-        workspace_dir = configured_home or str(Path.home())
+        configured_home = config.workspace.home_dir
+        workspace_dir = Path(configured_home).expanduser() if configured_home else Path.home()
 
+    from cli import PawCLI, TerminalRenderer
     from core.app import PawApp
-    from core.transport import Transport
 
-    transport = Transport(host=args.host, port=args.port)
-    app = PawApp(host=args.host, port=args.port, workspace_dir=workspace_dir, transport=transport)
-
-    # 先开始监听，再进入需要前端交互的初始化（例如模型选择）。
-    # 否则在没有配置模型时，前端连不上、选择请求永远等不到。
-    server_task = asyncio.create_task(transport.serve())
-    await app.start()
+    renderer = TerminalRenderer()
+    app = PawApp(workspace_dir=str(workspace_dir), sink=renderer)
     try:
-        await server_task
+        await app.start()
+        cli = PawCLI(app, renderer)
+        await cli.run()
     finally:
         await app.shutdown()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\n已退出")

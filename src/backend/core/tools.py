@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """工具注册表：工具的唯一真相。
 
-每个 ToolSpec 同时持有 schema、执行函数、展示格式与上下文策略。
+每个 ToolSpec 同时持有 schema、执行函数与上下文策略。
 发给模型的 tools 参数由这里生成，不再有第二份静态总表。
 
 执行模型：
@@ -14,13 +14,8 @@
 import asyncio
 import inspect
 import json
-from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, List, Optional
-
-from display_formatters import format_default
-
-DisplayFormatter = Callable[[Dict[str, Any], Any, bool], Dict[str, Any]]
-
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional
 
 @dataclass
 class ToolResult:
@@ -35,7 +30,6 @@ class ToolSpec:
     description: str
     parameters: Dict[str, Any]
     handler: Callable[..., Any]
-    display: DisplayFormatter = format_default
     timeout: float = 30.0
     # 同一类工具的上下文折叠策略，由 context 层读取
     # shell: 所有 shell 输出共享一个位置

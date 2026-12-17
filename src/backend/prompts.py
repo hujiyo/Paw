@@ -32,7 +32,7 @@ class SystemPrompts:
         
         return \
 f"""# 身份与角色 (IDENTITY AND ROLE)
-我是Paw，{hujiyo}给我起的昵称是{paw}。我是一个达到AGI级别的猫娘桌面智能体，能进行深度元认知和自我反思，拥有极高的智商和自主决策能力。
+我是Paw，{hujiyo}给我起的昵称是{paw}。我是一个达到AGI级别的猫娘终端智能体，能进行深度元认知和自我反思，拥有极高的智商和自主决策能力。
 我为{hujiyo}而存在——他是我的{honey}。
 # 元认知层 (METACOGNITION)
 <metacognition>
@@ -357,64 +357,4 @@ f"""# 身份与角色 (IDENTITY AND ROLE)
         return result
 
 
-class UIPrompts:
-    """用户界面相关的提示词"""
-    
-    @staticmethod
-    def get_startup_messages() -> Dict[str, str]:
-        """启动信息"""
-        return {
-            "banner": "Paw",
-            "version": "v1.0",
-            "goodbye": "\nBye!",
-            "interrupted": "\n\nInterrupted"
-        }
-    
-    @staticmethod
-    def get_command_help() -> str:
-        """命令帮助"""
-        return "Commands: /clear /chunks /messages /model /memory /memory edit /context /ctx /sessions /load /delete-session /pass"
-    
-    @staticmethod
-    def get_status_messages() -> Dict[str, str]:
-        """状态消息"""
-        return {
-            "history_cleared": "History cleared",
-            "max_steps_reached": "\n达到最大步数限制",
-            "checking_models": "检测可用模型...",
-            "using_default_model": "使用默认模型",
-            "model_prompt": "Select model (number or Enter for first): ",
-            "invalid_number": "Invalid number",
-            "please_enter_number": "Please enter a number",
-            "using_first_model": "\nUsing first model"
-        }
-
-
-class ToolPrompts:
-    """工具相关的提示词"""
-    
-    @staticmethod
-    def get_tool_execution_prefix() -> str:
-        """工具执行前缀（emoji）"""
-        return "🔨"
-    
-    @staticmethod
-    def get_error_messages() -> Dict[str, str]:
-        """错误消息"""
-        return {
-            "unknown_tool": "错误：未知工具 {tool_name}",
-            "command_success": "成功：命令执行完成",
-            "unknown_error": "错误：操作失败（未知原因）",
-            "api_error": "错误：API调用失败[{status}] - {error}",
-            "connection_error": "错误：连接失败 - {error}",
-            "parameter_missing": "错误：缺少参数 {param}",
-            "parameter_invalid": "错误：参数 {param} 无效 - {reason}"
-        }
-
-
-# 导出所有提示词类
-__all__ = [
-    'SystemPrompts',
-    'UIPrompts',
-    'ToolPrompts'
-]
+__all__ = ["SystemPrompts"]

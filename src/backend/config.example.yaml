@@ -1,6 +1,6 @@
 # Paw 配置示例。复制为实际配置后填写。
-# 实际配置文件位于用户数据目录（由 Electron 通过 PAW_CONFIG_DIR 指定），
-# 不会进入仓库，也不要提交任何真实密钥。
+# 默认路径 ~/.paw/config.yaml，可用 PAW_CONFIG_DIR 指定其他目录。
+# 实际配置不会进入仓库，也不要提交任何真实密钥。
 identity:
   name: Paw
   username: hujiyo
@@ -37,9 +37,3 @@ context:
   max_tokens: 64000
   keep_recent_turns: 4
   show_reasoning: true
-theme:
-  id: yaoye
-  titlebar: '#000000'
-  loading: '#000000'
-  main: '#000000'
-  accent: '#FF9E80'
