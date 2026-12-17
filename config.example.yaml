@@ -1,0 +1,22 @@
+identity:
+  name: Paw
+  username: hujiyo
+  honey: 老公
+api:
+  key: ''
+  url: https://open.bigmodel.cn/api/coding/paas/v4/chat/completions
+  model: null
+  key_env: ANTHROPIC_AUTH_TOKEN
+embeddings:
+  url: http://127.0.0.1:1234/v1/embeddings
+  model: text-embedding-qwen3-embedding-0.6b
+terminal:
+  shell: powershell
+  encoding: utf-8
+web:
+  search_engine: duckduckgo
+  max_results: 5
+  page_size: 4096
+  use_jina_reader: true
+system:
+  chunk_size: 64000
