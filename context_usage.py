@@ -19,7 +19,6 @@ CATEGORY_LABELS = {
     "skills": "技能清单",
     "conversation": "对话消息",
     "tool_results": "工具结果",
-    "terminal": "终端屏幕",
 }
 
 
@@ -62,7 +61,6 @@ def build_context_usage(
 
     conversation_tokens = 0
     tool_result_tokens = 0
-    terminal_tokens = 0
     for chunk in chunk_manager.chunks:
         if chunk.chunk_type == ChunkType.USER:
             conversation_tokens += count_text(chunk.content)
@@ -73,10 +71,6 @@ def build_context_usage(
                 conversation_tokens += count_json(tool_calls)
         elif chunk.chunk_type == ChunkType.TOOL_RESULT:
             tool_result_tokens += count_text(chunk.content)
-        elif chunk.chunk_type == ChunkType.SHELL:
-            terminal_tokens += count_text(
-                f"[当前终端屏幕]\n{chunk.content}\n[终端屏幕结束]"
-            )
 
     tokens_by_key = {
         "system": system_tokens,
@@ -84,7 +78,6 @@ def build_context_usage(
         "skills": skills_tokens,
         "conversation": conversation_tokens,
         "tool_results": tool_result_tokens,
-        "terminal": terminal_tokens,
     }
     categories = tuple(
         ContextCategory(key=key, label=CATEGORY_LABELS[key], tokens=tokens)

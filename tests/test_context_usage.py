@@ -1,6 +1,6 @@
 import unittest
 
-from chunk_system import ChunkManager
+from chunk_system import Chunk, ChunkManager, ChunkType
 from context_usage import build_context_usage
 from core.tokens import DEFAULT_COUNTER, count_json, count_text
 
@@ -46,7 +46,8 @@ class ContextUsageTests(unittest.TestCase):
         manager.add_tool_result("工具结果", tool_call_id="call_1", tool_name="demo")
         manager.add_thought("不发送给模型的思考")
         manager.add_tool_call("不发送给模型的旧式工具记录")
-        manager.add_shell_output("终端输出")
+        # 旧会话遗留的终端屏幕不再发送给模型，也不计入占用。
+        manager.chunks.append(Chunk("旧终端输出", ChunkType.SHELL))
 
         usage = build_context_usage(
             manager, "demo-model", skills_prompt=skills_banner
@@ -69,10 +70,7 @@ class ContextUsageTests(unittest.TestCase):
             + count_json(tool_calls),
         )
         self.assertEqual(tokens["tool_results"], count_text("工具结果"))
-        self.assertEqual(
-            tokens["terminal"],
-            count_text("[当前终端屏幕]\n终端输出\n[终端屏幕结束]"),
-        )
+        self.assertNotIn("terminal", tokens)
         self.assertEqual(usage.total, sum(tokens.values()))
         self.assertEqual(usage.free, 10000 - usage.total)
         self.assertAlmostEqual(usage.percent, usage.total / 10000 * 100)

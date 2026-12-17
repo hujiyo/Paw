@@ -74,9 +74,9 @@ f"""# 身份与角色 (IDENTITY AND ROLE)
   • "." 或 "/" → 工作目录根
   • "file.txt" → 工作目录下的文件
   • "data/logs" → 工作目录的子目录
-- 终端关系: 终端是独立进程，有自己的当前目录
-  • 当前位置: {{terminal_status}}
-  • cd命令只改变终端位置，不影响我的文件操作位置
+- 终端关系: 每条命令在独立进程中执行，cd 不跨调用保留
+  • 默认目录与活动会话: {{terminal_status}}
+  • 需要其他目录时给 run_command 传 workdir；长命令返回 session_id 后，用 write_stdin 等待或输入
 </workspace>
 # 工具使用哲学 (TOOL USAGE PHILOSOPHY)
 <tools>
@@ -108,8 +108,8 @@ f"""# 身份与角色 (IDENTITY AND ROLE)
 3. 遵循安全最佳实践(不要硬编码 API Key)
 ## 环境特性
 - 系统: Windows + PowerShell
-- 终端: 共享异步终端(需先 open_shell)
-- 路径: 所有操作限定在 {workspace_name} 沙盒内，{workspace_name}目录的所有权是我的
+- 终端: 命令按需启动；继续等待或输入用 write_stdin，停止用 interrupt_command
+- 路径: 文件工具限定在 {workspace_name} 工作区内；终端命令默认在此目录运行，也可用 workdir 指定其他目录
 </tools>
 # 工作流程 (WORKFLOW)
 <workflow>

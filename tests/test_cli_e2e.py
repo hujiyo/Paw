@@ -1,5 +1,6 @@
 """通过本机回环假模型服务验证真实 CLI 子进程的端到端行为。"""
 
+import json
 import os
 import re
 import subprocess
@@ -38,7 +39,7 @@ def make_config(server: FakeLLMServer, *, key_env="PAW_E2E_KEY") -> dict:
             "show_reasoning": True,
             "extra_body": {},
         },
-        "terminal": {"shell": "powershell", "encoding": "utf-8", "buffer_size": 24},
+        "terminal": {"shell": "powershell", "encoding": "utf-8"},
         "tool_execution": {"timeout": 2.0},
         "web": {"search_engine": "duckduckgo", "max_results": 5, "page_size": 4096, "use_jina_reader": False},
         "system": {"chunk_size": 64000},
@@ -261,6 +262,46 @@ class CliHarnessE2ETests(unittest.TestCase):
         self.assertEqual(len(sessions), 1)
         self.assertEqual(sessions[0]["turn_count"], 1)
 
+    def test_terminal_output_enters_context_only_as_tool_result(self):
+        marker = "terminal-output-marker"
+        turns = [
+            {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "call_terminal_1",
+                        "type": "function",
+                        "function": {
+                            "name": "run_command",
+                            "arguments": json.dumps(
+                                {"command": f"echo {marker}", "yield_time_ms": 10000}
+                            ),
+                        },
+                    }
+                ]
+            },
+            {"content": "终端输出已收到"},
+            {"content": STATUS_JSON},
+        ]
+        with FakeLLMServer(turns) as server:
+            proc, out, err = self.run_cli(server, "run terminal\n/exit\n")
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertGreaterEqual(len(server.requests), 2)
+
+            messages = server.requests[1]["body"]["messages"]
+            tool_messages = [m for m in messages if m.get("role") == "tool"]
+            self.assertTrue(tool_messages)
+            self.assertIn(marker, str(tool_messages[-1].get("content", "")))
+            self.assertIn("Process exited with code 0", str(tool_messages[-1].get("content", "")))
+            self.assertNotIn("[当前终端屏幕]", str(messages))
+
+        store = self.session_store()
+        record = store.load(store.list_sessions()[0]["session_id"])
+        types = [chunk["type"] for chunk in record.chunks]
+        self.assertNotIn("shell", types)
+        tool_results = [chunk["content"] for chunk in record.chunks if chunk["type"] == "tool_result"]
+        self.assertTrue(any(marker in content for content in tool_results))
+
     def test_context_usage_and_auto_edit_commands(self):
         def exit_turn(call_id):
             return {
@@ -286,7 +327,7 @@ class CliHarnessE2ETests(unittest.TestCase):
             self.assertIn("上下文用量", out)
             self.assertIn("fake-model ·", out)
             self.assertIn("/ 64k tokens", out)
-            for label in ("系统提示词", "工具定义", "技能清单", "对话消息", "工具结果", "终端屏幕"):
+            for label in ("系统提示词", "工具定义", "技能清单", "对话消息", "工具结果"):
                 self.assertIn(label, out)
             self.assertIn("已用总计", out)
             self.assertIn("剩余空间", out)

@@ -42,7 +42,6 @@ def build_full_manager() -> ChunkManager:
     manager.add_tool_result(
         "工具结果：文件内容", tool_call_id="call_1", tool_name="demo"
     )
-    manager.add_shell_output("终端屏幕输出\n$ echo hi")
     manager.add_assistant_response("最终回答")
 
     base_time = datetime(2026, 1, 2, 3, 4, 5, 123456)
@@ -89,7 +88,10 @@ class ChunkRoundTripTests(unittest.TestCase):
         )
 
         self.assertEqual(len(restored.chunks), len(manager.chunks))
-        self.assertEqual({c.chunk_type for c in restored.chunks}, set(ChunkType))
+        self.assertEqual(
+            {c.chunk_type for c in restored.chunks},
+            set(ChunkType) - {ChunkType.SHELL},
+        )
         for original, loaded in zip(manager.chunks, restored.chunks):
             self.assertIsInstance(loaded, Chunk)
             self.assertEqual(loaded.chunk_type, original.chunk_type)
@@ -153,12 +155,6 @@ class ChunkRoundTripTests(unittest.TestCase):
         self.assertTrue(restored.delete_chunk(last_index))
         self.assertEqual(restored.current_tokens, sum(c.tokens for c in restored.chunks))
 
-        # Shell 语块也被恢复，并且可以被原有的 Shell 管理逻辑处理
-        self.assertTrue(restored.has_shell_chunk())
-        self.assertTrue(restored.remove_shell_chunk())
-        self.assertFalse(restored.has_shell_chunk())
-        self.assertEqual(restored.current_tokens, sum(c.tokens for c in restored.chunks))
-
     def test_from_json_handles_legacy_missing_tokens_and_empty_list(self):
         timestamp = "2026-01-02T03:04:05.123456"
         restored = ChunkManager.from_json(
@@ -207,6 +203,18 @@ class ChunkRoundTripTests(unittest.TestCase):
         )
         metadata["nested"]["values"].append(3)
         self.assertEqual(restored.chunks[0].metadata, {"nested": {"values": [1, 2]}})
+
+    def test_legacy_shell_snapshot_is_restored_but_never_sent_to_model(self):
+        manager = ChunkManager(max_tokens=4096)
+        manager.add_user_input("你好")
+        manager.chunks.append(Chunk("旧终端屏幕\n$ echo hi", ChunkType.SHELL))
+
+        restored = ChunkManager.from_json(manager.to_json(), max_tokens=4096)
+        self.assertIn(ChunkType.SHELL, {chunk.chunk_type for chunk in restored.chunks})
+        self.assertEqual(
+            restored.get_context_for_llm(),
+            [{"role": "user", "content": "你好"}],
+        )
 
     def test_from_json_rejects_invalid_data(self):
         ts = "2026-01-02T03:04:05.123456"

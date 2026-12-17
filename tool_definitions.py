@@ -164,21 +164,25 @@ SCHEMA_RUN_COMMAND = {
     "type": "function",
     "function": {
         "name": "run_command",
-        "description": "PROPOSE a command to run on behalf of the user. Make sure to specify command exactly as it should be run in the shell.",
+        "description": "Run a shell command and return its session ID plus initial output. Waits up to yield_time_ms; if the command is still running, reports the session ID so you can continue with write_stdin. Use workdir to choose the working directory. Expiry of the wait does not kill the command.",
         "parameters": {
             "type": "object",
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "The exact command line string to execute."
+                    "description": "The command line to execute."
                 },
-                "cwd": {
+                "workdir": {
                     "type": "string",
-                    "description": "The current working directory for the command"
+                    "description": "Working directory for the command. Relative paths resolve against the workspace. Defaults to the workspace root."
                 },
-                "blocking": {
-                    "type": "boolean",
-                    "description": "If true, the command will block until finished. Default is true."
+                "yield_time_ms": {
+                    "type": "integer",
+                    "description": "Milliseconds to wait for output before returning. Defaults to 10000, capped at 30000. Does not limit the command's total lifetime."
+                },
+                "max_output_tokens": {
+                    "type": "integer",
+                    "description": "Output token budget for this result. Defaults to 10000, capped at 30000."
                 }
             },
             "required": ["command"]
@@ -186,15 +190,33 @@ SCHEMA_RUN_COMMAND = {
     }
 }
 
-SCHEMA_OPEN_SHELL = {
+SCHEMA_WRITE_STDIN = {
     "type": "function",
     "function": {
-        "name": "open_shell",
-        "description": "Start a shared async terminal window. Will wait for the command prompt to appear before returning, ensuring the terminal is fully ready.",
+        "name": "write_stdin",
+        "description": "Continue a command started by run_command. Send chars to its stdin, or pass empty chars to wait for more output without sending input. Returns only output produced since the previous call, plus the exit code or running session ID. Polling does not restart the command.",
         "parameters": {
             "type": "object",
-            "properties": {},
-            "required": []
+            "properties": {
+                "session_id": {
+                    "type": "integer",
+                    "description": "Session ID returned by run_command while the command is still running."
+                },
+                "chars": {
+                    "type": "string",
+                    "description": "Text to send to stdin. Leave empty or omit to poll for output without sending input.",
+                    "default": ""
+                },
+                "yield_time_ms": {
+                    "type": "integer",
+                    "description": "Milliseconds to wait for output. Defaults to 5000 for an empty poll and 250 when writing input; capped at 30000."
+                },
+                "max_output_tokens": {
+                    "type": "integer",
+                    "description": "Output token budget for this result. Defaults to 10000, capped at 30000."
+                }
+            },
+            "required": ["session_id"]
         }
     }
 }
@@ -203,29 +225,16 @@ SCHEMA_INTERRUPT_COMMAND = {
     "type": "function",
     "function": {
         "name": "interrupt_command",
-        "description": "Interrupt the currently running long-running command, equivalent to sending Ctrl+C signal.",
-        "parameters": {
-            "type": "object",
-            "properties": {},
-            "required": []
-        }
-    }
-}
-
-SCHEMA_WAIT = {
-    "type": "function",
-    "function": {
-        "name": "wait",
-        "description": "Wait for a specified duration (in seconds), used for synchronizing async operations.",
+        "description": "Stop a running command and its child processes. The process may be terminated instead of exiting gracefully. Other sessions are unaffected.",
         "parameters": {
             "type": "object",
             "properties": {
-                "seconds": {
-                    "type": "number",
-                    "description": "The number of seconds to wait, can be integer or decimal"
+                "session_id": {
+                    "type": "integer",
+                    "description": "Session ID returned by run_command while the command is still running."
                 }
             },
-            "required": ["seconds"]
+            "required": ["session_id"]
         }
     }
 }
@@ -453,47 +462,29 @@ def register_all_tools(tools_instance):
         category="search"
     )
 
-# === Shell 工具（已有 singleton 优化）===
-    # 这些工具共享一个 "shell" chunk，通过 ChunkType.SHELL 实现
-    # 注意：shell 的 singleton 逻辑目前在 ChunkManager 中特殊处理
-    # 这里只是标记，实际逻辑保持不变
-    
+    # === 终端工具 ===
+
     register_tool(
         name="run_command",
         schema=SCHEMA_RUN_COMMAND,
         handler=tools_instance.run_command,
-        # shell chunk 的管理目前由 _refresh_shell_chunk 处理
-        # 这里的 singleton_key 暂时不生效，保持兼容
-        singleton_key=key_constant("shell"),
-        category="shell"
+        category="terminal"
     )
-    
+
     register_tool(
-        name="open_shell",
-        schema=SCHEMA_OPEN_SHELL,
-        handler=tools_instance.open_shell,
-        singleton_key=key_constant("shell"),
-        category="shell"
+        name="write_stdin",
+        schema=SCHEMA_WRITE_STDIN,
+        handler=tools_instance.write_stdin,
+        category="terminal"
     )
-    
+
     register_tool(
         name="interrupt_command",
         schema=SCHEMA_INTERRUPT_COMMAND,
         handler=tools_instance.interrupt_command,
-        singleton_key=key_constant("shell"),
-        category="shell"
+        category="terminal"
     )
-    
-    # === 辅助工具 ===
-    
-    register_tool(
-        name="wait",
-        schema=SCHEMA_WAIT,
-        handler=tools_instance.wait,
-        max_call_pairs=3,  # 只保留最近3次调用（tool_call + tool_result 配对）
-        category="utility"
-    )
-    
+
     # === TODO-list 工具 ===
     
     register_tool(
@@ -812,9 +803,8 @@ MAIN_TOOL_NAMES = [
     "glob",
     "grep",
     "run_command",
-    "open_shell",
+    "write_stdin",
     "interrupt_command",
-    "wait",
     "search_web",
     "load_url_content",
     "read_page",
@@ -858,9 +848,8 @@ TOOLS_SCHEMA = [
     SCHEMA_GLOB,
     SCHEMA_GREP,
     SCHEMA_RUN_COMMAND,
-    SCHEMA_OPEN_SHELL,
+    SCHEMA_WRITE_STDIN,
     SCHEMA_INTERRUPT_COMMAND,
-    SCHEMA_WAIT,
     # Web 工具
     SCHEMA_SEARCH_WEB,
     SCHEMA_LOAD_URL_CONTENT,

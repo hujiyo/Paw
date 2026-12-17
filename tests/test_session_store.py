@@ -497,7 +497,6 @@ class SessionStoreTestCase(unittest.TestCase):
             ],
         )
         manager.add_tool_result("工具结果", tool_call_id="call_1", tool_name="demo")
-        manager.add_shell_output("终端输出")
         manager.add_assistant_response("最终回答")
 
         meta = self.store.save(

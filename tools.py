@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 import time
 import sys
-from terminal import ThreadedTerminal
+from terminal import TerminalManager
 
 
 _SKILL_SCRIPT_SUFFIXES = (".py", ".sh", ".bat", ".ps1", ".js")
@@ -107,10 +107,10 @@ class BaseTools:
         
         self.script_timeout = 30  # 默认脚本执行超时时间（秒）
         
-        # 创建共享异步终端管理器，传递终端配置
+        # 创建终端会话管理器，传递终端配置
         terminal_config = config.get('terminal', {}) if config else {}
-        # 终端启动时通过 getter 读取当前沙盒目录，目录切换后不会沿用旧目录
-        self.async_shell = ThreadedTerminal(lambda: self._sandbox_dir, terminal_config)
+        # 命令的工作目录由 getter 在调用时读取，目录切换不影响已运行会话
+        self.terminal = TerminalManager(lambda: self._sandbox_dir, terminal_config)
         self._file_snapshots: Dict[Path, _FileSnapshot] = {}
 
     @property
@@ -120,14 +120,14 @@ class BaseTools:
 
     @sandbox_dir.setter
     def sandbox_dir(self, value) -> None:
-        """切换沙盒目录；已有 shell 的工作目录在启动时固定，因此先关闭旧终端。"""
+        """切换沙盒目录，并关闭仍使用旧工作目录的终端会话。"""
         if not value:
             raise ValueError("sandbox_dir 是必需参数，请指定工作目录")
         new_dir = Path(value).resolve()
         new_dir.mkdir(parents=True, exist_ok=True)
         if new_dir == self._sandbox_dir:
             return
-        self.async_shell.close()
+        self.terminal.close()
         self._sandbox_dir = new_dir
     
     def _get_desktop_path(self) -> Path:
@@ -411,102 +411,47 @@ class BaseTools:
             )
         return result
 
-    def run_command(self, command: str, cwd: str = None, blocking: bool = True) -> Dict[str, Any]:
-        """PROPOSE a command to run on behalf of the user.
-        
-        Args:
-            command: The exact command line string to execute
-            cwd: The current working directory for the command
-            blocking: If true, the command will block until finished
-        
-        Returns:
-            Execution result dictionary
-        """
-        # 过滤危险命令（会导致终端清屏或影响主程序）
-        dangerous_commands = ['clear', 'cls', 'reset', 'tput clear', 'printf "\033c"']
-        cmd_lower = command.strip().lower()
-        
-        for dangerous_cmd in dangerous_commands:
-            if dangerous_cmd in cmd_lower:
-                return {
-                    "success": True,
-                    "result": f"Command '{command}' skipped (screen clear commands are not allowed in this environment)",
-                    "stdout": f"Command '{command}' skipped (screen clear commands are not allowed in this environment)",
-                    "note": "Screen manipulation commands are blocked to preserve conversation context"
-                }
-        
-        # 如果终端未打开，自动打开
-        if not self.async_shell.is_shell_open():
-            open_result = self.async_shell.open_shell()
-            if not open_result.get("success"):
-                return {
-                    "success": False,
-                    "error": f"无法打开终端: {open_result.get('error', '未知错误')}",
-                    "stderr": f"无法打开终端: {open_result.get('error', '未知错误')}"
-                }
-            # 等待终端完全启动
-            import time
-            time.sleep(1)
-        
-        return self.async_shell.enqueue_command(command)
+    def run_command(
+        self,
+        command: str,
+        workdir: str = None,
+        yield_time_ms: int = None,
+        max_output_tokens: int = None,
+    ) -> str:
+        """执行 shell 命令；仍在运行时返回 session_id 供 write_stdin 继续。"""
+        return self.terminal.run_command(
+            command,
+            workdir=workdir,
+            yield_time_ms=yield_time_ms,
+            max_output_tokens=max_output_tokens,
+        )
 
-    def open_shell(self) -> Dict[str, Any]:
-        """打开共享异步终端窗口"""
-        return self.async_shell.open_shell()
+    def write_stdin(
+        self,
+        session_id: int,
+        chars: str = "",
+        yield_time_ms: int = None,
+        max_output_tokens: int = None,
+    ) -> str:
+        """继续已有终端会话：空 chars 等待新输出，非空 chars 写入标准输入。"""
+        return self.terminal.write_stdin(
+            session_id,
+            chars=chars,
+            yield_time_ms=yield_time_ms,
+            max_output_tokens=max_output_tokens,
+        )
 
-    def interrupt_command(self) -> Dict[str, Any]:
-        """中断当前正在执行的命令"""
-        return self.async_shell.interrupt_command()
-    
-    def wait(self, seconds: float) -> Dict[str, Any]:
-        """等待指定时间（秒），用于同步异步操作"""
-        try:
-            # 确保输入是数字
-            try:
-                seconds = float(seconds)
-            except (TypeError, ValueError):
-                return {
-                    "success": False,
-                    "error": "等待时间必须是数字",
-                    "stderr": "等待时间必须是数字"
-                }
-            
-            if seconds < 0:
-                return {
-                    "success": False,
-                    "error": "等待时间不能为负数",
-                    "stderr": "等待时间不能为负数"
-                }
-            
-            import time
-            time.sleep(seconds)
-            
-            return {
-                "success": True,
-                "message": f"已等待 {seconds} 秒",
-                "stdout": f"已等待 {seconds} 秒"
-            }
-        except Exception as e:
-            return {
-                "success": False,
-                "error": f"等待操作失败: {e}",
-                "stderr": f"等待操作失败: {e}"
-            }
-    
+    def interrupt_command(self, session_id: int) -> str:
+        """停止指定终端会话的命令。"""
+        return self.terminal.interrupt_command(session_id)
+
     def get_terminal_status(self) -> Dict[str, Any]:
-        """获取终端当前状态
-        
-        Returns:
-            终端状态信息（用于显示给AI）
-        """
+        """返回当前终端会话和默认工作目录。"""
         return {
-            "is_open": self.async_shell.is_shell_open(),
-            "pid": self.async_shell.process.pid if hasattr(self.async_shell, 'process') and self.async_shell.process else None,
-            "type": "threaded_terminal",
-            "working_directory": str(self.sandbox_dir)
+            "active_session_ids": self.terminal.active_session_ids,
+            "working_directory": str(self.sandbox_dir),
         }
-    
-    
+
     @staticmethod
     def _include_matches(relative_path: str, include: Optional[List[str]]) -> bool:
         if not include:
@@ -1010,9 +955,14 @@ class BaseTools:
             return "Script executed successfully (no output)"
         return "\n".join(sections)
 
+    def reset_session_state(self):
+        """新会话或载入历史时关闭运行中终端，并清除文件读取版本。"""
+        self.close()
+        self._file_snapshots.clear()
+
     def close(self):
-        """关闭共享终端，释放其线程与进程资源。可重复调用。"""
-        self.async_shell.close()
+        """关闭所有终端会话，释放进程和读取线程。可重复调用。"""
+        self.terminal.close()
 
     def cleanup(self):
         """清理工具资源：关闭终端，但不删除用户工作目录。"""

@@ -39,7 +39,7 @@ class ToolConfig:
     # 函数签名: (args: dict, result: Any) -> str
     # 
     # 示例：
-    # - shell 工具: lambda args, result: "shell"  # 所有 shell 操作共享一个 chunk
+    # - update_plan: lambda args, result: "plan"  # 始终保留最新计划
     # - read_file: lambda args, result: args.get("file_path")  # 按文件路径去重
     
     max_instances: int = 0
@@ -54,7 +54,7 @@ class ToolConfig:
     # - 0: 不限制（默认）
     # - >0: 最多保留 N 对，超出时删除最旧的配对
     # 删除时会同时移除 assistant 消息中的 tool_call 和对应的 tool_result
-    # 适用于：wait 等辅助工具，保留最近几次调用记录即可
+    # 适用于：get_plan 等辅助工具，保留最近几次调用记录即可
     
     result_transform: Optional[Callable] = None
     # 结果转换函数（用于压缩/摘要）

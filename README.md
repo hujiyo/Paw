@@ -31,7 +31,7 @@ api:
   extra_body: {}
 
 terminal:
-  buffer_size: 24
+  encoding: utf-8
 
 tool_execution:
   timeout: 30.0
@@ -92,7 +92,7 @@ tool_execution:
 | `/chunks` | 查看当前语块和上下文视图（调试） |
 | `/messages` | 查看发给模型的完整消息列表（调试） |
 | `/edit` | 进入对话历史编辑界面；退出后清屏并重绘历史 |
-| `/context`、`/ctx` | 按类别估算当前上下文占用（系统提示词、工具定义、技能、对话、工具结果、终端屏幕） |
+| `/context`、`/ctx` | 按类别估算当前上下文占用（系统提示词、工具定义、技能、对话、工具结果） |
 | `/context auto-edit` | 进入隔离分支，让模型自动整理当前上下文 |
 | `/context stats` | 查看上下文编辑统计 |
 
@@ -110,7 +110,7 @@ tool_execution:
 
 会话会自动保存到 `~/.paw/sessions/sessions.sqlite3`。每轮用户输入、助手回复、工具结果、编辑操作、模式切换和上下文修改后都会落盘；退出或输入结束时再次保存。
 
-会话记录包含标题、工作目录、模型、模式、消息数量、轮次数和完整语块快照。启动时使用 `--resume` 或在会话中用 `/load` 可恢复上下文、模型、模式和 Todo 计划。Shell 进程本身不会被恢复，载入旧会话后共享终端处于关闭状态。
+会话记录包含标题、工作目录、模型、模式、消息数量、轮次数和完整语块快照。启动时使用 `--resume` 或在会话中用 `/load` 可恢复上下文、模型、模式和 Todo 计划。终端会话本身不会被恢复，载入旧会话或开始新会话时会关闭运行中的命令。
 
 会话历史只在当前会话上下文中使用。Paw 不包含自动记忆、Embedding 检索或回忆意图判断，也不会把其他会话的内容悄悄注入系统提示词。需要过往信息时，由模型自行调用基础工具查找它能访问到的文件和资料；持久化的会话记录只用于显式恢复。
 
@@ -130,11 +130,13 @@ tool_execution:
 
 系统提示词会自动列出可用技能。模型通过 `load_skill` 读取技能说明，通过 `run_skill_script` 执行技能脚本。脚本仅允许技能内 `scripts/` 下的 `.py`、`.sh`、`.bat`、`.ps1`、`.js`，拒绝绝对路径和路径穿越；非零退出码和超时会返回明确错误。
 
-## 工作目录与共享终端
+## 终端会话
 
-共享终端会跟随当前工作目录。切换会话工作目录或设置 `tools.sandbox_dir` 时，旧终端会关闭，下一次 Shell 工具调用会在新目录重新启动终端。
+每条 `run_command` 都在独立进程中执行，默认工作目录是当前工作区，也可以用 `workdir` 指定其他已存在目录。命令在 `yield_time_ms` 内结束就直接返回输出和退出码；仍在运行时返回 `session_id`，后续用 `write_stdin(session_id, chars="", yield_time_ms=...)` 等待新增输出，或用非空 `chars` 写入标准输入。`interrupt_command(session_id)` 用于停止指定命令。
 
-终端输出缓冲按 UTF-8 字节数限制（`terminal.buffer_size`，单位 KB，范围 4-64，默认 24），超出时按整行丢弃最早输出，避免长输出无界占用内存。
+输出按调用交付：终端不会生成常驻的“当前终端屏幕”语块，命令输出只作为对应工具结果进入上下文。每次结果只包含自上次读取以来新产生的输出，并有输出 token 预算与明确的截断提示；输出超过 `max_output_tokens`（默认 10000，最高 30000）时保留头尾并标注原文 token 数。命令的 `yield_time_ms` 只决定工具本次等待多久，不会终止命令；`write_stdin` 的空字符轮询默认等待 5 秒，写入输入时默认等待 250 毫秒。
+
+切换工作目录、切换会话或退出程序时会关闭运行中的终端会话。`cd` 不跨调用保留；需要指定目录时使用 `workdir`。终端输出按 `terminal.encoding`（默认 `utf-8`）解码。
 
 ## 项目结构
 
@@ -151,7 +153,7 @@ tool_runtime.py        工具异步执行与超时
 tools.py               文件、终端、Skill、Todo 等工具
 tool_definitions.py    工具 schema 与注册
 tool_registry.py       工具注册表
-terminal.py            线程化共享终端
+terminal.py            终端会话管理、增量输出与中断
 chunk_system.py        语块、上下文导出与快照恢复
 mode_prompts.py        default / coding / chatting / learning 提示词
 prompts.py             身份、系统提示词与命令帮助
@@ -170,7 +172,7 @@ tests/                 单元测试与回环模型服务集成测试
 .\myvenv\Scripts\python.exe -m unittest discover -s tests -t . -v
 ```
 
-测试不访问真实模型服务，使用临时 HOME、临时会话库和只监听本机回环地址的脚本化模型服务；覆盖协议适配、流式推理与工具调用、会话保存/恢复/删除、模式、重试与继续、工具超时、终端缓冲、Skills 等。
+测试不访问真实模型服务，使用临时 HOME、临时会话库和只监听本机回环地址的脚本化模型服务；覆盖协议适配、流式推理与工具调用、会话保存/恢复/删除、模式、重试与继续、工具超时、文件工具、终端会话、Skills 等。
 
 ## 已知边界
 

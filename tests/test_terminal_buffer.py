@@ -1,180 +1,205 @@
-import io
+# -*- coding: utf-8 -*-
+import os
+import re
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
-from terminal import ThreadedTerminal
 from tools import BaseTools
 
 
-class _FakeStdoutProcess:
-    """只提供输出读取循环所需的 stdout 与 poll 行为，不启动真实进程。"""
-
-    def __init__(self, text: str):
-        self._text = text
-        self.stdout = io.StringIO(text)
-        self.pid = 1234
-
-    def poll(self):
-        return 0 if self.stdout.tell() >= len(self._text) else None
+def shell_command(script_path: Path) -> str:
+    if os.name == "nt":
+        return f'& "{sys.executable}" "{script_path}"'
+    return f'"{sys.executable}" "{script_path}"'
 
 
-class TerminalBufferTests(unittest.TestCase):
+class TerminalSessionTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.tmpdir = Path(self._tmp.name)
-
-    def test_default_buffer_size_is_24_kb(self):
-        terminal = ThreadedTerminal(self.tmpdir)
-        self.assertEqual(terminal.max_buffer_size, 24 * 1024)
-
-    def test_buffer_size_is_clamped_to_4_64_kb(self):
-        cases = [(1, 4), (4, 4), (8, 8), (24, 24), (64, 64), (100, 64)]
-        for configured, expected_kb in cases:
-            with self.subTest(configured=configured):
-                terminal = ThreadedTerminal(
-                    self.tmpdir, {"buffer_size": configured}
-                )
-                self.assertEqual(terminal.max_buffer_size, expected_kb * 1024)
-
-    def test_invalid_buffer_size_is_rejected(self):
-        with self.assertRaises(ValueError):
-            ThreadedTerminal(self.tmpdir, {"buffer_size": "big"})
-
-    def test_trim_limits_utf8_bytes_and_keeps_whole_lines(self):
-        terminal = ThreadedTerminal(self.tmpdir, {"buffer_size": 4})
-        lines = [
-            f"第{i:03d}行 " + "中" * 40 + "\n"
-            for i in range(100)
-        ]
-        text = "".join(lines)
-        self.assertGreater(len(text.encode("utf-8")), terminal.max_buffer_size)
-
-        terminal.process = _FakeStdoutProcess(text)
-        terminal.is_running = True
-        terminal._stop_flag = False
-        terminal._read_output_loop()
-
-        buffer = terminal.output_buffer
-        total_bytes = sum(len(line.encode("utf-8")) for line in buffer)
-        self.assertLessEqual(total_bytes, 4 * 1024)
-        self.assertGreater(len(buffer), 1)
-        self.assertEqual("".join(buffer), text[-len("".join(buffer)):])
-        self.assertEqual(buffer[-1], lines[-1])
-        for remaining, original in zip(buffer, lines[-len(buffer):]):
-            self.assertEqual(remaining, original)
-            self.assertTrue(remaining.endswith("\n"))
-
-    def test_single_overlong_latest_line_is_kept_whole(self):
-        terminal = ThreadedTerminal(self.tmpdir, {"buffer_size": 4})
-        overlong = "长" * 3000 + "\n"
-        self.assertGreater(len(overlong.encode("utf-8")), terminal.max_buffer_size)
-        terminal.output_buffer = ["old line\n", overlong]
-
-        with terminal.lock:
-            terminal._trim_buffer_by_size()
-
-        self.assertEqual(terminal.output_buffer, [overlong])
-
-    def test_sandbox_getter_is_read_dynamically(self):
-        dir_a = self.tmpdir / "a"
-        dir_b = self.tmpdir / "b"
-        current = {"dir": dir_a}
-        terminal = ThreadedTerminal(lambda: current["dir"])
-
-        self.assertEqual(terminal.sandbox_dir, dir_a)
-        current["dir"] = dir_b
-        self.assertEqual(terminal.sandbox_dir, dir_b)
-
-    def test_direct_path_remains_supported(self):
-        terminal = ThreadedTerminal(self.tmpdir)
-        self.assertEqual(terminal.sandbox_dir, self.tmpdir)
-
-    def test_close_releases_process_and_thread_state(self):
-        terminal = ThreadedTerminal(self.tmpdir)
-        process = mock.MagicMock()
-        process.poll.return_value = None
-        process.stdin.closed = False
-        process.stdout.closed = False
-        terminal.process = process
-        terminal.is_running = True
-
-        terminal.close()
-        terminal.close()
-
-        process.terminate.assert_called_once_with()
-        process.wait.assert_called_once_with(timeout=2)
-        process.stdin.close.assert_called_once_with()
-        process.stdout.close.assert_called_once_with()
-        self.assertIsNone(terminal.process)
-        self.assertFalse(terminal.is_running)
-        self.assertIsNone(terminal.worker_thread)
-        self.assertFalse(terminal.is_shell_open())
-
-
-class BaseToolsSandboxTests(unittest.TestCase):
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.tmpdir = Path(self._tmp.name)
-        self.dir_a = self.tmpdir / "a"
-        self.dir_b = self.tmpdir / "b"
-        self.tools = BaseTools(sandbox_dir=str(self.dir_a))
+        self.root = Path(self._tmp.name)
+        self.tools = BaseTools(str(self.root))
         self.addCleanup(self.tools.close)
 
-    def test_sandbox_setter_updates_directory_and_terminal_getter(self):
-        self.assertEqual(self.tools.sandbox_dir, self.dir_a.resolve())
-        self.assertEqual(self.tools.async_shell.sandbox_dir, self.dir_a.resolve())
-        self.assertTrue(self.dir_a.is_dir())
+    def write_script(self, name: str, body: str) -> Path:
+        path = self.root / name
+        path.write_text(body, encoding="utf-8")
+        return path
 
-        self.tools.sandbox_dir = self.dir_b
+    @staticmethod
+    def session_id(result: str) -> int:
+        match = re.search(r"Process running with session ID (\d+)", result)
+        if not match:
+            raise AssertionError(f"no running session in result: {result!r}")
+        return int(match.group(1))
 
-        self.assertEqual(self.tools.sandbox_dir, self.dir_b.resolve())
-        self.assertEqual(self.tools.async_shell.sandbox_dir, self.dir_b.resolve())
-        self.assertTrue(self.dir_b.is_dir())
+    def test_short_command_returns_output_and_exit_code(self):
+        result = self.tools.run_command("echo hello")
+        self.assertIn("Process exited with code 0", result)
+        self.assertIn("hello", result)
+        self.assertNotIn("Process running with session ID", result)
+        self.assertEqual(self.tools.terminal.active_session_ids, [])
 
-    def test_sandbox_setter_does_not_close_on_same_directory(self):
-        fake_shell = mock.Mock()
-        self.tools.async_shell = fake_shell
+    def test_running_command_returns_session_and_polls_only_new_output(self):
+        script = self.write_script(
+            "incremental.py",
+            "import time\n"
+            "print('first', flush=True)\n"
+            "time.sleep(2.0)\n"
+            "print('second', flush=True)\n",
+        )
+        result = self.tools.run_command(
+            shell_command(script), yield_time_ms=1200
+        )
+        session_id = self.session_id(result)
+        self.assertIn("first", result.splitlines())
+        self.assertNotIn("second", result.splitlines())
 
-        self.tools.sandbox_dir = self.dir_a
+        polled = self.tools.write_stdin(session_id, yield_time_ms=5000)
+        self.assertIn("Process exited with code 0", polled)
+        self.assertIn("second", polled.splitlines())
+        self.assertNotIn("first", polled.splitlines())
+        self.assertEqual(self.tools.terminal.active_session_ids, [])
 
-        fake_shell.close.assert_not_called()
+    def test_write_stdin_sends_input_to_running_process(self):
+        script = self.write_script(
+            "stdin_probe.py",
+            "import sys\n"
+            "line = sys.stdin.readline()\n"
+            "print('got:' + line.strip(), flush=True)\n",
+        )
+        result = self.tools.run_command(
+            shell_command(script), yield_time_ms=500
+        )
+        session_id = self.session_id(result)
+        completed = self.tools.write_stdin(
+            session_id, chars="hello\n", yield_time_ms=5000
+        )
+        self.assertIn("Process exited with code 0", completed)
+        self.assertIn("got:hello", completed)
 
-    def test_sandbox_setter_closes_shell_when_directory_changes(self):
-        fake_shell = mock.Mock()
-        self.tools.async_shell = fake_shell
+    def test_interrupt_stops_only_the_target_session(self):
+        script = self.write_script(
+            "sleep_probe.py",
+            "import time\n"
+            "print('started', flush=True)\n"
+            "time.sleep(30)\n",
+        )
+        first = self.session_id(
+            self.tools.run_command(shell_command(script), yield_time_ms=800)
+        )
+        second = self.session_id(
+            self.tools.run_command(shell_command(script), yield_time_ms=800)
+        )
+        message = self.tools.interrupt_command(first)
+        self.assertIn(f"session {first}", message)
 
-        self.tools.sandbox_dir = self.dir_b
+        first_result = self.tools.write_stdin(first, yield_time_ms=5000)
+        self.assertIn("Process exited with code", first_result)
+        second_result = self.tools.write_stdin(second, yield_time_ms=500)
+        self.assertIn("Process running with session ID", second_result)
+        self.assertIn(second, self.tools.terminal.active_session_ids)
 
-        fake_shell.close.assert_called_once_with()
-        self.assertEqual(self.tools.sandbox_dir, self.dir_b.resolve())
+        self.tools.interrupt_command(second)
+        self.assertIn(
+            "Process exited with code",
+            self.tools.write_stdin(second, yield_time_ms=5000),
+        )
 
-    def test_terminal_worker_uses_current_sandbox_directory(self):
-        self.tools.sandbox_dir = self.dir_b
-        seen = {}
+    def test_workdir_and_no_implicit_cd_between_calls(self):
+        (self.root / "sub").mkdir()
+        script = self.write_script(
+            "where.py", "import os\nprint(os.getcwd(), flush=True)\n"
+        )
+        in_sub = self.tools.run_command(
+            shell_command(script), workdir="sub", yield_time_ms=10000
+        )
+        self.assertIn(str((self.root / "sub").resolve()).lower(), in_sub.lower())
 
-        def fake_popen(command, **kwargs):
-            seen["command"] = command
-            seen["cwd"] = kwargs.get("cwd")
-            raise RuntimeError("stop before launching a real shell")
+        in_root = self.tools.run_command(
+            shell_command(script), yield_time_ms=10000
+        )
+        self.assertIn(str(self.root.resolve()).lower(), in_root.lower())
 
-        with mock.patch("terminal.subprocess.Popen", side_effect=fake_popen):
-            self.tools.async_shell._worker_loop()
+        cd_result = self.tools.run_command(
+            "Set-Location sub", yield_time_ms=10000
+        )
+        self.assertIn("Process exited with code 0", cd_result)
+        after_cd = self.tools.run_command(
+            shell_command(script), yield_time_ms=10000
+        )
+        self.assertIn(str(self.root.resolve()).lower(), after_cd.lower())
 
-        self.assertEqual(Path(seen["cwd"]), self.dir_b.resolve())
-        self.assertFalse(self.tools.async_shell.is_shell_open())
+    def test_output_budget_keeps_head_tail_and_reports_truncation(self):
+        script = self.write_script(
+            "noise.py",
+            "for index in range(400):\n"
+            "    print(f'{index:04d}' + 'x' * 120)\n",
+        )
+        result = self.tools.run_command(
+            shell_command(script),
+            yield_time_ms=10000,
+            max_output_tokens=120,
+        )
+        self.assertIn("Process exited with code 0", result)
+        self.assertIn("Warning: output truncated (original token count:", result)
+        self.assertIn("[... output omitted ...]", result)
+        self.assertIn("0000", result)
+        self.assertIn("0399", result)
 
-    def test_base_tools_close_closes_terminal(self):
-        fake_shell = mock.Mock()
-        self.tools.async_shell = fake_shell
+    def test_invalid_session_and_arguments_return_errors(self):
+        self.assertTrue(
+            self.tools.write_stdin(99999).startswith("Error: Unknown session ID")
+        )
+        self.assertTrue(
+            self.tools.write_stdin("bad").startswith("Error: session_id must be")
+        )
+        self.assertTrue(
+            self.tools.run_command("").startswith("Error: command must be")
+        )
+        self.assertTrue(
+            self.tools.run_command("echo hi", yield_time_ms="soon").startswith("Error:")
+        )
+        self.assertTrue(
+            self.tools.run_command("echo hi", max_output_tokens=0).startswith("Error:")
+        )
+
+    def test_close_terminates_sessions_and_is_idempotent(self):
+        script = self.write_script(
+            "sleep_close.py",
+            "import time\nprint('started', flush=True)\ntime.sleep(30)\n",
+        )
+        result = self.tools.run_command(shell_command(script), yield_time_ms=800)
+        session_id = self.session_id(result)
+        session = self.tools.terminal._sessions[session_id]
+        self.assertIsNone(session.process.poll())
 
         self.tools.close()
-        self.tools.cleanup()
+        self.tools.close()
+        self.assertEqual(self.tools.terminal.active_session_ids, [])
+        self.assertIsNotNone(session.process.poll())
 
-        self.assertEqual(fake_shell.close.call_count, 2)
+    def test_invalid_encoding_is_rejected(self):
+        with self.assertRaises(ValueError):
+            BaseTools(str(self.root), {"terminal": {"encoding": "not-a-real-codec"}})
+
+    def test_new_session_state_closes_terminal_and_clears_file_snapshots(self):
+        (self.root / "note.txt").write_text("hello\n", encoding="utf-8")
+        self.tools.read_file("note.txt")
+        self.assertIn((self.root / "note.txt").resolve(), self.tools._file_snapshots)
+
+        script = self.write_script(
+            "sleep_reset.py",
+            "import time\nprint('started', flush=True)\ntime.sleep(30)\n",
+        )
+        result = self.tools.run_command(shell_command(script), yield_time_ms=800)
+        self.session_id(result)
+
+        self.tools.reset_session_state()
+        self.assertEqual(self.tools.terminal.active_session_ids, [])
+        self.assertEqual(self.tools._file_snapshots, {})
 
 
 if __name__ == "__main__":

@@ -23,8 +23,6 @@ api:
 terminal:
   shell: powershell
   encoding: utf-8
-  # 终端输出缓冲上限（KB，4-64），超出后按整行丢弃最早输出
-  buffer_size: 24
 
 tool_execution:
   # 单个工具调用超时时间（秒）

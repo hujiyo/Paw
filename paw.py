@@ -218,8 +218,8 @@ class Paw:
         """结束当前会话状态并准备一个延迟落库的新会话。"""
         if save_current:
             self._persist_session()
-        if getattr(self, "tools", None) is not None and self.tools.async_shell.is_shell_open():
-            self.tools.close()
+        if getattr(self, "tools", None) is not None:
+            self.tools.reset_session_state()
         self.tools._todo_plan = []
         self.chunk_manager.clear()
         self.current_session_id = self._new_session_meta()["session_id"]
@@ -304,8 +304,7 @@ class Paw:
             mode = "default"
 
         self._persist_session()
-        if self.tools.async_shell.is_shell_open():
-            self.tools.close()
+        self.tools.reset_session_state()
 
         self.chunk_manager = restored
         self.current_session_id = record.session_id
@@ -323,7 +322,6 @@ class Paw:
         if self.context_manager is not None:
             self.context_manager.branch_manager.main_chunk_manager = self.chunk_manager
             self.context_manager.executor_config.model = self.model
-        self._refresh_shell_chunk()
         self._restore_todo_state()
         self.ui.refresh_conversation_history(
             self.chunk_manager.chunks,
@@ -386,10 +384,17 @@ class Paw:
         terminal_status = self.tools.get_terminal_status()
         
         # 构建终端信息
-        if terminal_status.get('is_open'):
-            terminal_info = f"共享终端已开启 (PID: {terminal_status.get('pid')}, 工作目录: {terminal_status.get('working_directory')})"
+        active_sessions = terminal_status.get('active_session_ids', [])
+        if active_sessions:
+            terminal_info = (
+                f"工作目录: {terminal_status.get('working_directory')}；"
+                f"运行中的终端会话: {', '.join(str(item) for item in active_sessions)}"
+            )
         else:
-            terminal_info = f"终端未启动 (工作目录: {terminal_status.get('working_directory')})"
+            terminal_info = (
+                f"工作目录: {terminal_status.get('working_directory')}；"
+                "没有运行中的终端会话"
+            )
         
         # 使用提示词配置文件（传入工作目录名称和身份信息）
         main_prompt = SystemPrompts.get_main_system_prompt(
@@ -485,16 +490,19 @@ class Paw:
         """
         args = args or {}
         
-        if tool_name == "open_shell":
-            cwd = args.get("working_directory", ".")
-            return {'line1': cwd, 'line2': '', 'has_line2': False}
-        
-        elif tool_name == "run_command":
+        if tool_name == "run_command":
             cmd = args.get("command", "")[:60]
             return {'line1': cmd, 'line2': '', 'has_line2': False, 'is_command': True}
         
         elif tool_name == "interrupt_command":
-            return {'line1': '已中断', 'line2': '', 'has_line2': False}
+            session_id = args.get("session_id", "?")
+            return {'line1': f'session {session_id}', 'line2': '', 'has_line2': False}
+
+        elif tool_name == "write_stdin":
+            session_id = args.get("session_id", "?")
+            chars = args.get("chars", "")
+            action = "输入" if chars else "等待输出"
+            return {'line1': f'session {session_id} · {action}', 'line2': '', 'has_line2': False}
         
         elif tool_name == "read_file":
             path = args.get("file_path", "")
@@ -547,10 +555,6 @@ class Paw:
                 summary += f' (+{len(lines)-1})'
             return {'line1': f'"{pattern}"', 'line2': summary, 'has_line2': True}
 
-        elif tool_name == "wait":
-            seconds = args.get("seconds", 0)
-            return {'line1': f"{seconds}s", 'line2': '', 'has_line2': False}
-        
         elif tool_name == "update_plan":
             # 解析 JSON 结果
             try:
@@ -667,25 +671,6 @@ class Paw:
             brief = result.replace('\n', ' ')[:40]
             return {'line1': brief, 'line2': '', 'has_line2': False}
     
-    def _refresh_shell_chunk(self, move_to_end: bool = False):
-        """刷新Shell输出到chunk（如果终端已打开）
-        
-        Args:
-            move_to_end: 是否将 Shell chunk 移动到末尾
-                - True: 终端操作后调用，Shell chunk 紧跟在操作之后
-                - False: 普通刷新，只更新内容不移动位置
-        """
-        if self.tools.async_shell.is_shell_open():
-            # 获取终端屏幕快照
-            screen_output = self.tools.async_shell.get_screen_snapshot()
-            if screen_output:
-                # 更新Shell chunk
-                self.chunk_manager.update_shell_output(screen_output, move_to_end=move_to_end)
-        else:
-            # 终端已关闭，移除Shell chunk
-            if self.chunk_manager.has_shell_chunk():
-                self.chunk_manager.remove_shell_chunk()
-    
     async def _call_llm_with_tools(self, messages: List[Dict]) -> Dict[str, Any]:
         """调用语言模型（支持Function Calling + 流式输出）
         
@@ -782,6 +767,15 @@ class Paw:
             "finish_reason": response.finish_reason
         }
     
+    def _tool_timeout_for(self, tool_name: str, args: Dict[str, Any]) -> float:
+        """为终端轮询工具预留等待预算，避免工具运行时在正常返回前先超时。"""
+        timeout = self.tool_timeout
+        if tool_name in ("run_command", "write_stdin"):
+            yield_ms = args.get("yield_time_ms")
+            if isinstance(yield_ms, (int, float)) and not isinstance(yield_ms, bool):
+                timeout = max(timeout, min(max(yield_ms, 0), 30_000) / 1000 + 5)
+        return timeout
+
     async def _execute_tool(self, tool_call: Dict) -> Dict[str, Any]:
         """执行工具调用 - 使用 ToolRegistry 统一管理"""
         tool_name = tool_call.get("tool")
@@ -798,11 +792,12 @@ class Paw:
             
             # 同步 handler 在线程中运行，协程 handler 在当前循环运行，两者都有超时
             handler = tool_config.handler
-            result = await run_tool(handler, args, timeout=self.tool_timeout, name=tool_name)
-            
-            # Shell 工具特殊处理：刷新终端 chunk
-            if tool_config.category == "shell":
-                self._refresh_shell_chunk(move_to_end=False)
+            result = await run_tool(
+                handler,
+                args,
+                timeout=self._tool_timeout_for(tool_name, args),
+                name=tool_name,
+            )
             
             # 统一返回格式
             if isinstance(result, str):
@@ -925,9 +920,6 @@ class Paw:
             if step_count > 1:  # 从第二次调用开始注入状态
                 updated_prompt = self._create_system_prompt(include_state=True)
             
-            # 刷新Shell输出到chunk（如果终端已打开）
-            self._refresh_shell_chunk()
-            
             # 从chunk_manager获取上下文消息
             messages = self.chunk_manager.get_context_for_llm()
             
@@ -1037,12 +1029,6 @@ class Paw:
                         max_call_pairs=max_call_pairs
                     )
                     self._persist_session()
-                    
-                    # 如果是 Shell 相关工具，移动 Shell chunk 到末尾
-                    # 确保 Shell Output 出现在 Tool Result 之后（作为下一轮对话的开始）
-                    # 避免插在 Assistant 和 Tool Result 之间破坏 API 规范
-                    if tool_config and tool_config.category == "shell":
-                        self._refresh_shell_chunk(move_to_end=True)
                     
                     # 收集工具结果用于状态评估
                     self.last_tool_results.append({
@@ -1563,8 +1549,7 @@ class Paw:
                 self.ui.print_error(f"Error: {e}")
 
         self._persist_session()
-        if self.tools.async_shell.is_shell_open():
-            self.tools.close()
+        self.tools.close()
 
 
 async def main():
