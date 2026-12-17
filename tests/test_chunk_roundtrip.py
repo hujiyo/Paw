@@ -28,6 +28,7 @@ def build_full_manager() -> ChunkManager:
     manager = ChunkManager(max_tokens=4096, tools_schema=copy.deepcopy(TOOLS_SCHEMA))
     manager.add_system_prompt("你是测试助手。\n系统提示词需要完整保留。")
     manager.add_user_input("第一问\n带换行和 emoji 🙂")
+    manager.add_time_context("time-context\n- 当前时间: 2026-01-02T03:04:05+08:00")
     manager.add_thought("内部思考：先调用工具")
     manager.add_tool_call("tool_call: demo(path='a.txt')")
     manager.add_assistant_response(

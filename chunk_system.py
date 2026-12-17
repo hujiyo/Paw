@@ -23,6 +23,7 @@ class ChunkType(Enum):
     TOOL_CALL = "tool_call"    # 工具调用
     TOOL_RESULT = "tool_result"  # 工具结果
     COMPACT = "compact_summary"  # 上下文压缩摘要，同时标记新的上下文起点
+    TIME_CONTEXT = "time_context"  # 请求前采样的时间上下文，作为 user 角色附加到末尾
     SHELL = "shell"            # 旧会话中遗留的终端快照；不再生成，也不进入模型上下文
 
 
@@ -54,6 +55,7 @@ class Chunk:
             ChunkType.TOOL_CALL: Fore.CYAN,       # 工具调用 - 青色
             ChunkType.TOOL_RESULT: Fore.YELLOW,   # 工具结果 - 黄色
             ChunkType.COMPACT: Fore.CYAN,         # 上下文压缩摘要 - 青色
+            ChunkType.TIME_CONTEXT: Fore.CYAN,    # 时间上下文 - 青色
             ChunkType.SHELL: Fore.MAGENTA,        # Shell输出 - 紫色
         }
         
@@ -286,6 +288,12 @@ class ChunkManager:
         chunk = self.add_chunk(cleaned, ChunkType.COMPACT, metadata=metadata)
         self._recalculate_tokens()
         return chunk
+
+    def add_time_context(self, content: str) -> Chunk:
+        """追加一段模型可见的时间上下文（发送时包装为 user 角色的 system-reminder）。"""
+        return self.add_chunk(
+            content, ChunkType.TIME_CONTEXT, metadata={"source": "time-context"}
+        )
     
     def _enforce_max_call_pairs(self, tool_name: str, max_pairs: int):
         """
@@ -425,6 +433,13 @@ class ChunkManager:
                 messages.append({
                     "role": "user",
                     "content": format_compact_summary(chunk.content),
+                })
+
+            # 时间上下文：以 user 角色发送的 system-reminder，不伪装成真实用户输入
+            elif chunk.chunk_type == ChunkType.TIME_CONTEXT:
+                messages.append({
+                    "role": "user",
+                    "content": f"<system-reminder>\n{chunk.content}\n</system-reminder>",
                 })
             
         # 添加剩余的系统内容
@@ -618,15 +633,20 @@ class ChunkManager:
     def get_editable_chunks(self) -> List[Tuple[int, 'Chunk']]:
         """获取当前活动上下文中可由用户手动编辑的语块。
 
-        系统提示词和压缩摘要不可编辑。压缩摘要同时是活动上下文的边界，
-        删除它会让更早的历史重新生效，因此不把它暴露为可删除语块。
+        系统提示词、压缩摘要和时间上下文不可编辑。压缩摘要同时是活动
+        上下文的边界，删除它会让更早的历史重新生效，因此不把它暴露为
+        可删除语块。
         
         Returns:
             [(index, chunk), ...] 列表，index 是在 self.chunks 中的真实索引
         """
         editable = []
         for i, chunk in self.get_active_chunks():
-            if chunk.chunk_type not in (ChunkType.SYSTEM, ChunkType.COMPACT):
+            if chunk.chunk_type not in (
+                ChunkType.SYSTEM,
+                ChunkType.COMPACT,
+                ChunkType.TIME_CONTEXT,
+            ):
                 editable.append((i, chunk))
         return editable
     
@@ -648,7 +668,11 @@ class ChunkManager:
         if 0 <= index < len(self.chunks):
             chunk = self.chunks[index]
             boundary = self._last_compaction_index()
-            if chunk.chunk_type in (ChunkType.SYSTEM, ChunkType.COMPACT):
+            if chunk.chunk_type in (
+                ChunkType.SYSTEM,
+                ChunkType.COMPACT,
+                ChunkType.TIME_CONTEXT,
+            ):
                 return False
             if boundary != -1 and index < boundary:
                 return False
@@ -720,7 +744,11 @@ class ChunkManager:
         if 0 <= index < len(self.chunks):
             chunk = self.chunks[index]
             boundary = self._last_compaction_index()
-            if chunk.chunk_type in (ChunkType.SYSTEM, ChunkType.COMPACT):
+            if chunk.chunk_type in (
+                ChunkType.SYSTEM,
+                ChunkType.COMPACT,
+                ChunkType.TIME_CONTEXT,
+            ):
                 return False
             if boundary != -1 and index < boundary:
                 return False

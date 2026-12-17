@@ -605,6 +605,12 @@ class UI:
                     f"{self.COLORS['assistant_text']}{chunk.content}{Style.RESET_ALL}"
                 )
 
+            elif chunk.chunk_type == ChunkType.TIME_CONTEXT:
+                print(
+                    f"\n{self.COLORS['dim']}⏱ 上下文注入 · time-context{Style.RESET_ALL}\n"
+                    f"{self.COLORS['dim']}{chunk.content}{Style.RESET_ALL}"
+                )
+
     # ==================== 模型选择界面 ====================
     def show_model_list(self, models: List[str]):
         """显示可用模型列表"""

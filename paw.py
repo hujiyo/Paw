@@ -45,6 +45,25 @@ from session_store import EmptySessionError, SessionStore, has_valid_user_messag
 from tool_runtime import run_tool
 
 
+TIME_CONTEXT_REFRESH_SECONDS = 600
+
+
+def _as_naive_local(value: datetime) -> datetime:
+    """把带有偏移的时间换算成本地无偏移时间，便于与 datetime.now() 相减。"""
+    if value.tzinfo is not None:
+        return value.astimezone().replace(tzinfo=None)
+    return value
+
+
+def _format_elapsed(seconds: float) -> str:
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total}秒"
+    if total < 3600:
+        return f"{total // 60}分{total % 60}秒"
+    return f"{total // 3600}小时{(total % 3600) // 60}分"
+
+
 class Paw:
     """
     Paw - 数字生命体主程序
@@ -62,7 +81,6 @@ class Paw:
             workspace_dir: 工作目录路径，如果为None则从 PAW_HOME 环境变量读取
         """
         # 基础配置
-        self.birth_time = datetime.now()
         self._startup_t0 = time.perf_counter()
         self._startup_marks = []
 
@@ -432,7 +450,7 @@ class Paw:
         
         # 使用提示词配置文件（传入工作目录名称和身份信息）
         main_prompt = SystemPrompts.get_main_system_prompt(
-            self.paw, self.birth_time, self.workspace_name,
+            self.paw, self.workspace_name,
             hujiyo=self.hujiyo, honey=self.honey
         )
         
@@ -459,6 +477,67 @@ class Paw:
         else:
             self.chunk_manager.add_system_prompt(prompt)
         return prompt
+
+    def _maybe_add_time_context(self, force: bool = False) -> Optional[Chunk]:
+        """在模型可见上下文末尾追加时间读数，不改写已有前缀。
+
+        新用户回合总会采样一次；工具循环中仅当距上一次读数超过
+        TIME_CONTEXT_REFRESH_SECONDS 时追加。读数写入语块并随会话持久化，
+        恢复会话后原有前缀保持不变。
+        """
+        now = datetime.now()
+        active = [chunk for _, chunk in self.chunk_manager.get_active_chunks()]
+        previous = None
+        last_time_context = None
+        for chunk in reversed(active):
+            if chunk.chunk_type in (ChunkType.SYSTEM, ChunkType.COMPACT):
+                continue
+            if previous is None and chunk.chunk_type in (
+                ChunkType.USER,
+                ChunkType.ASSISTANT,
+                ChunkType.TOOL_RESULT,
+                ChunkType.TIME_CONTEXT,
+            ):
+                previous = chunk
+            if chunk.chunk_type == ChunkType.TIME_CONTEXT:
+                last_time_context = chunk
+                break
+
+        if not force and last_time_context is not None:
+            elapsed = (
+                now - _as_naive_local(last_time_context.timestamp)
+            ).total_seconds()
+            if elapsed < TIME_CONTEXT_REFRESH_SECONDS:
+                return None
+
+        local_now = now.astimezone()
+        offset = local_now.strftime("%z")
+        offset_text = (
+            f"UTC{offset[:3]}:{offset[3:]}" if len(offset) == 5 else "本地时区"
+        )
+        if previous is None:
+            baseline = "上一条模型可见消息"
+            elapsed_text = "unavailable"
+        else:
+            baseline = (
+                "上一条时间上下文"
+                if previous.chunk_type == ChunkType.TIME_CONTEXT
+                else "上一条模型可见消息"
+            )
+            elapsed_text = _format_elapsed(
+                (now - _as_naive_local(previous.timestamp)).total_seconds()
+            )
+
+        text = (
+            "time-context\n"
+            "系统在发送本请求前采样的当前时间（不是用户输入）:\n"
+            f"- 当前时间: {local_now.isoformat(timespec='seconds')}\n"
+            f"- 时区偏移: {offset_text}\n"
+            f"- 距{baseline}: {elapsed_text}"
+        )
+        chunk = self.chunk_manager.add_time_context(text)
+        chunk.timestamp = now
+        return chunk
     
     def _try_fix_json(self, raw_json: str) -> dict:
         """尝试修复常见的 JSON 格式问题
@@ -936,6 +1015,7 @@ class Paw:
         """处理用户输入 - 完全符合OpenAI Function Calling标准"""
         # 0. 添加用户输入
         if add_user:
+            self._maybe_add_time_context(force=True)
             self.chunk_manager.add_user_input(user_input)
             self._persist_session()
         
@@ -949,6 +1029,8 @@ class Paw:
             step_count += 1
             
             # 从chunk_manager获取上下文消息
+            if self._maybe_add_time_context() is not None:
+                self._persist_session()
             messages = self.chunk_manager.get_context_for_llm()
             
             # 调用支持Function Calling的API

@@ -74,6 +74,10 @@ def build_context_usage(
             tool_result_tokens += count_text(chunk.content)
         elif chunk.chunk_type == ChunkType.COMPACT:
             conversation_tokens += count_text(format_compact_summary(chunk.content))
+        elif chunk.chunk_type == ChunkType.TIME_CONTEXT:
+            conversation_tokens += count_text(
+                f"<system-reminder>\n{chunk.content}\n</system-reminder>"
+            )
 
     tokens_by_key = {
         "system": system_tokens,

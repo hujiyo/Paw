@@ -154,6 +154,64 @@ class CliHarnessE2ETests(unittest.TestCase):
         self.assertIn(ChunkType.ASSISTANT.value, types)
         self.assertTrue(any("hello from note" in c["content"] for c in record.chunks if c["type"] == "tool_result"))
 
+    def test_time_context_is_appended_outside_system_prompt(self):
+        with FakeLLMServer(
+            [{"content": "first reply"}, {"content": "second reply"}]
+        ) as server:
+            proc, out, err = self.run_cli(
+                server, "first question\nsecond question\n/exit\n"
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertEqual(len(server.requests), 2)
+            first_messages = server.requests[0]["body"]["messages"]
+            second_messages = server.requests[1]["body"]["messages"]
+
+        system_text = first_messages[0]["content"]
+        self.assertEqual(first_messages[0]["role"], "system")
+        self.assertNotIn("当前时间:", system_text)
+        self.assertNotIn("运行时长:", system_text)
+        self.assertEqual(first_messages[0], second_messages[0])
+
+        first_reminders = [
+            message
+            for message in first_messages
+            if message.get("role") == "user"
+            and "<system-reminder>" in str(message.get("content", ""))
+        ]
+        self.assertEqual(len(first_reminders), 1)
+        reminder_text = first_reminders[0]["content"]
+        self.assertTrue(reminder_text.startswith("<system-reminder>\ntime-context\n"))
+        self.assertIn("当前时间:", reminder_text)
+        self.assertRegex(
+            reminder_text, r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}"
+        )
+        self.assertIn("时区偏移: UTC", reminder_text)
+
+        # 第二次请求完整复用第一次请求的前缀，时间读数只追加不替换
+        self.assertEqual(second_messages[:len(first_messages)], first_messages)
+        second_reminders = [
+            message
+            for message in second_messages
+            if message.get("role") == "user"
+            and "<system-reminder>" in str(message.get("content", ""))
+        ]
+        self.assertEqual(len(second_reminders), 2)
+        self.assertEqual(second_reminders[0], first_reminders[0])
+
+        store = self.session_store()
+        record = store.load(store.list_sessions()[0]["session_id"])
+        self.assertEqual(record.turn_count, 2)
+        time_chunks = [
+            chunk for chunk in record.chunks if chunk["type"] == "time_context"
+        ]
+        self.assertEqual(len(time_chunks), 2)
+        self.assertNotIn(
+            "当前时间:",
+            "\n".join(
+                chunk["content"] for chunk in record.chunks if chunk["type"] == "system"
+            ),
+        )
+
     def test_resume_preserves_saved_context_verbatim(self):
         (self.work / "note.txt").write_text("hello from note", encoding="utf-8")
         turns = [

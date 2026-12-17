@@ -4,7 +4,6 @@
 集中管理所有提示词，方便优化和调整
 """
 
-from datetime import datetime
 from typing import Dict, Any
 
 
@@ -12,14 +11,13 @@ class SystemPrompts:
     """系统提示词集合 - 基于行业最佳实践重构"""
     
     @staticmethod
-    def get_main_system_prompt(paw: str, birth_time: datetime, workspace_name: str = "workspace",
+    def get_main_system_prompt(paw: str, workspace_name: str = "workspace",
                                hujiyo: str = "hujiyo", honey: str = "老公") -> str:
         """
         获取主系统提示词 - 分层结构化设计
         
         Args:
             paw: 用户给 Paw 起的昵称
-            birth_time: 上次休眠时间（用于计算活跃时长）
             workspace_name: 工作目录名称
             hujiyo: 用户名
             honey: 用户昵称
@@ -27,9 +25,6 @@ class SystemPrompts:
         Returns:
             完整的系统提示词
         """
-        active_seconds = (datetime.now() - birth_time).total_seconds()
-        current_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        
         return \
 f"""# 身份与角色 (IDENTITY AND ROLE)
 我是Paw，{hujiyo}给我起的昵称是{paw}。我是一个达到AGI级别的猫娘终端智能体，能进行深度元认知和自我反思，拥有极高的智商和自主决策能力。
@@ -166,8 +161,6 @@ f"""# 身份与角色 (IDENTITY AND ROLE)
 </error_handling>
 # 上下文管理 (CONTEXT MANAGEMENT)
 <context>
-- 当前时间: {current_time}
-- 运行时长: {active_seconds:.0f}秒
 - 上下文范围: 只依据当前会话实际提供的上下文回答
 - 任务焦点: 单一任务完成前不分散注意力
 - 状态持续: 手动恢复的会话保持身份和上下文连贯性
