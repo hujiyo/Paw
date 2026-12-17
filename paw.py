@@ -28,7 +28,6 @@ if sys.platform == "win32":
     os.environ['PYTHONIOENCODING'] = 'utf-8'
 
 # 导入核心组件
-from autostatus import AutoStatus
 from tools import BaseTools
 from chunk_system import ChunkManager, ChunkType, Chunk
 from context_usage import build_context_usage
@@ -132,9 +131,6 @@ class Paw:
         register_web_tools(self.web_tools)
         _mark("WebTools 初始化")
         
-        # 动态状态管理器（延迟初始化，等模型确定后）
-        self.autostatus = None
-        
         # 上下文管理（使用语块系统，传入工具schema）
         self.chunk_manager = ChunkManager(max_tokens=64000, tools_schema=TOOLS_SCHEMA)
         _mark("ChunkManager 初始化")
@@ -160,9 +156,6 @@ class Paw:
         # 注意：消息历史现在完全由chunk_manager管理
         # 不再使用self.messages
         
-        # 工具调用结果收集（用于状态评估）
-        self.last_tool_results = []
-
         # 启动耗时记录仅供内部排查，不对用户输出
     
     def _load_config(self) -> dict:
@@ -318,8 +311,6 @@ class Paw:
             self.workspace_name = workspace.name
             self.tools.sandbox_dir = workspace
         self.system_prompt = self._create_system_prompt()
-        if self.autostatus is not None:
-            self.autostatus.model = self.model
         if self.context_manager is not None:
             self.context_manager.branch_manager.main_chunk_manager = self.chunk_manager
             self.context_manager.executor_config.model = self.model
@@ -327,7 +318,6 @@ class Paw:
         self.ui.refresh_conversation_history(
             self.chunk_manager.chunks,
             self.model,
-            self.autostatus.current_state if self.autostatus else None,
         )
         self.ui.print_dim(f"[会话] 已加载 {record.session_id}: {record.title}")
         return True
@@ -397,7 +387,6 @@ class Paw:
         self.ui.refresh_conversation_history(
             self.chunk_manager.chunks,
             self.model,
-            self.autostatus.current_state if self.autostatus else None,
         )
         self.ui.print_dim(
             f"[压缩] 上下文已压缩: {before.total} → {after.total} tokens"
@@ -413,12 +402,8 @@ class Paw:
             return
         raise KeyboardInterrupt
 
-    def _create_system_prompt(self, include_state: bool = False) -> str:
-        """创建系统提示词 - 第一人称视角
-        
-        Args:
-            include_state: 是否包含动态状态
-        """
+    def _create_system_prompt(self) -> str:
+        """创建系统提示词 - 第一人称视角"""
         # 获取终端状态
         terminal_status = self.tools.get_terminal_status()
         
@@ -456,10 +441,6 @@ class Paw:
         skills_prompt = self.tools.get_skills_prompt()
         if skills_prompt:
             prompt = prompt + "\n\n" + skills_prompt
-        
-        # 如果需要，注入动态状态
-        if include_state and self.autostatus is not None:
-            prompt = self.autostatus.inject_to_prompt(prompt)
         
         # 添加或更新系统提示词到语块管理器
         has_system = any(c.chunk_type == ChunkType.SYSTEM for c in self.chunk_manager.chunks)
@@ -937,7 +918,6 @@ class Paw:
         self.ui.refresh_conversation_history(
             self.chunk_manager.chunks,
             self.model,
-            self.autostatus.current_state if self.autostatus else None,
         )
         await self.process_input(user_text, add_user=False)
         return True
@@ -957,10 +937,6 @@ class Paw:
         
         while True:
             step_count += 1
-            
-            # 更新系统提示词，注入动态状态
-            if step_count > 1:  # 从第二次调用开始注入状态
-                updated_prompt = self._create_system_prompt(include_state=True)
             
             # 从chunk_manager获取上下文消息
             messages = self.chunk_manager.get_context_for_llm()
@@ -1072,11 +1048,6 @@ class Paw:
                     )
                     self._persist_session()
                     
-                    # 收集工具结果用于状态评估
-                    self.last_tool_results.append({
-                        "tool": function_name,
-                        "success": success
-                    })
                 if turn_finish_reason == "stopped":
                     break
             
@@ -1090,26 +1061,6 @@ class Paw:
             else:
                 # 有工具调用，重置计数
                 no_action_count = 0
-        
-        # 评估状态（使用独立的API调用）
-        if self.autostatus is not None and turn_finish_reason not in ("error", "stopped"):
-            try:
-                # 只保留最近5个工具结果
-                if len(self.last_tool_results) > 5:
-                    self.last_tool_results = self.last_tool_results[-5:]
-                
-                # 从chunk_manager获取最近的消息用于状态评估
-                recent_messages = self.chunk_manager.get_context_for_llm()[-6:]
-                
-                # 评估新状态
-                await self.autostatus.evaluate_state(
-                    conversation_history=recent_messages,
-                    tool_results=self.last_tool_results
-                )
-                
-            except Exception as e:
-                # 状态评估失败不影响主流程
-                pass
         
         self._persist_session()
         return final_response
@@ -1180,7 +1131,6 @@ class Paw:
         self.ui.refresh_conversation_history(
             self.chunk_manager.chunks,
             self.model,
-            self.autostatus.current_state if self.autostatus else None
         )
     
     async def _enter_context_branch_mode(self, instruction: str = None):
@@ -1313,10 +1263,6 @@ class Paw:
         # 模型选择完毕，清屏准备进入主界面
         self.ui.clear_screen()
         
-        # 现在模型已确定，初始化AutoStatus
-        if self.autostatus is None:
-            self.autostatus = AutoStatus(self.api_url, self.model, self.api_key)
-        
         # 初始化上下文分支管理器
         if self.context_manager is None:
             self.context_manager = AutoContextManager(
@@ -1332,7 +1278,7 @@ class Paw:
         
         # 启动横幅
         self.ui.print_welcome()
-        self.ui.show_status_bar(self.model, self.autostatus.current_state if self.autostatus else None)
+        self.ui.show_status_bar(self.model)
 
         # 按命令行的 --resume 恢复指定会话或最近的会话
         resume_target = getattr(self, "_startup_resume", None)
@@ -1385,7 +1331,6 @@ class Paw:
                     self.ui.refresh_conversation_history(
                         self.chunk_manager.chunks,
                         self.model,
-                        self.autostatus.current_state if self.autostatus else None,
                     )
                     self.ui.print_dim(status_msg)
                     continue
@@ -1395,7 +1340,6 @@ class Paw:
                     self.ui.refresh_conversation_history(
                         self.chunk_manager.chunks,
                         self.model,
-                        self.autostatus.current_state if self.autostatus else None,
                     )
                     self.ui.print_dim(f"[会话] 已开始新会话 {self.current_session_id}")
                     continue
@@ -1406,14 +1350,6 @@ class Paw:
                 
                 if user_input == '/chunks':
                     self.chunk_manager.print_context(show_llm_view=True)
-                    # 打印 autostatus 上下文
-                    if self.autostatus is not None:
-                        self.ui.show_autostatus_debug(
-                            self.autostatus.conversation_rounds,
-                            self.autostatus.current_state,
-                            self.autostatus.last_prompt,
-                            self.autostatus.last_response
-                        )
                     continue
                 
                 if user_input == '/model':
@@ -1421,8 +1357,6 @@ class Paw:
                     new_model = await self._select_model(use_alternate_screen=True)
                     self.model = new_model
                     self.llm.config.model = new_model
-                    if self.autostatus is not None:
-                        self.autostatus.model = new_model
                     if self.context_manager is not None:
                         self.context_manager.executor_config.model = new_model
                     self.ui.show_model_selected(self.model)
@@ -1518,7 +1452,6 @@ class Paw:
                         self.ui.refresh_conversation_history(
                             self.chunk_manager.chunks,
                             self.model,
-                            self.autostatus.current_state if self.autostatus else None,
                         )
                     continue
 

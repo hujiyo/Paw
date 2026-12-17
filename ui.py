@@ -7,7 +7,6 @@ UI系统 - Claude Code 风格重构版
 
 import os
 import sys
-import json
 import re
 import shutil
 import unicodedata
@@ -421,11 +420,6 @@ class UI:
         if extra_info:
             if 'model' in extra_info:
                 parts.append(f"model: {extra_info['model']}")
-            if 'autostatus' in extra_info:
-                status = extra_info['autostatus']
-                if isinstance(status, dict):
-                    mode = status.get('execution_mode', 'unknown')
-                    parts.append(f"mode: {mode}")
 
         if self.performance_data['tool_calls'] > 0:
             parts.append(f"tools: {self.performance_data['tool_calls']}")
@@ -561,7 +555,7 @@ class UI:
 
     # ==================== 对话历史重渲染 ====================
     
-    def refresh_conversation_history(self, chunks: List, model: str = None, autostatus: dict = None):
+    def refresh_conversation_history(self, chunks: List, model: str = None):
         """从对话起始位置重新渲染整个对话历史
         
         用于编辑对话后同步更新主屏幕显示
@@ -569,14 +563,13 @@ class UI:
         Args:
             chunks: ChunkManager 的 chunks 列表
             model: 当前模型名称（用于状态栏）
-            autostatus: AutoStatus 状态（用于状态栏）
         """
         from chunk_system import ChunkType
         
         # 清屏并重建标题、状态栏和对话历史
         self.clear_screen()
         self.print_welcome()
-        self.show_status_bar(model, autostatus)
+        self.show_status_bar(model)
         
         # 重新渲染每个 chunk（保持与原始打印一致的格式）
         for chunk in chunks:
@@ -637,13 +630,11 @@ class UI:
 
     # ==================== 状态栏 ====================
     
-    def show_status_bar(self, model: str = None, autostatus: dict = None):
+    def show_status_bar(self, model: str = None):
         """显示状态栏"""
         extra_info = {}
         if model:
             extra_info['model'] = model
-        if autostatus:
-            extra_info['autostatus'] = autostatus
         print(self.format_status_bar(extra_info))
 
     # ==================== 命令帮助 ====================
@@ -728,25 +719,6 @@ class UI:
             if len(line) > self.WIDTH:
                 line = self.truncate(line, self.WIDTH)
             print(line)
-
-    def show_autostatus_debug(self, rounds: int, state: dict, prompt: str = None, response: str = None):
-        """显示 AutoStatus 调试信息"""
-        self.print_dim(f"\n{self.draw_line()}")
-        self.print_dim("AutoStatus 调试信息")
-        self.print_dim(f"对话轮次: {rounds}")
-        
-        # 状态 JSON 可能很长，截断显示
-        state_str = json.dumps(state, ensure_ascii=False)
-        if len(state_str) > self.CONTENT_WIDTH:
-            state_str = self.truncate(state_str, self.CONTENT_WIDTH)
-        self.print_dim(f"当前状态: {state_str}")
-        
-        if prompt:
-            self.print_dim("\n[发送给LLM的提示词]")
-            self.print_dim(self.truncate(prompt, self.CONTENT_WIDTH * 2))
-        if response:
-            self.print_dim(f"\n[LLM响应] {self.truncate(response, self.CONTENT_WIDTH)}")
-        self.print_dim(self.draw_line())
 
     def show_messages_debug(self, messages: List[Dict]):
         """显示消息历史调试信息"""

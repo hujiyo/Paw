@@ -17,7 +17,6 @@ from tests.fake_llm_server import FakeLLMServer
 
 
 REPO = Path(__file__).resolve().parents[1]
-STATUS_JSON = '{"cognitive_load":"medium","execution_mode":"exploring","confidence":0.7,"recent_focus":"测试"}'
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 
 
@@ -115,7 +114,6 @@ class CliHarnessE2ETests(unittest.TestCase):
                 ],
             },
             {"reasoning": "整理文件内容", "content": "文件里是: hello from note"},
-            {"content": STATUS_JSON},
         ]
         with FakeLLMServer(turns) as server:
             proc, out, err = self.run_cli(server, "请读一下 note.txt\n/sessions\n/save\n/exit\n")
@@ -125,7 +123,7 @@ class CliHarnessE2ETests(unittest.TestCase):
             self.assertIn("read_file", out)
             self.assertIn("文件里是: hello from note", out)
             self.assertIn("[会话] 已保存", out)
-            self.assertGreaterEqual(len(server.requests), 2)
+            self.assertEqual(len(server.requests), 2)
 
             first = server.requests[0]
             self.assertEqual(first["headers"].get("Authorization"), "Bearer test-key-123")
@@ -138,6 +136,13 @@ class CliHarnessE2ETests(unittest.TestCase):
             tool_messages = [m for m in second["body"]["messages"] if m.get("role") == "tool"]
             self.assertTrue(tool_messages, msg=second["body"])
             self.assertIn("hello from note", str(tool_messages[0].get("content", "")))
+            for request in server.requests:
+                system_text = "\n".join(
+                    str(message.get("content") or "")
+                    for message in request["body"]["messages"]
+                    if message.get("role") == "system"
+                )
+                self.assertNotIn("<current_state>", system_text)
 
         store = self.session_store()
         sessions = store.list_sessions()
@@ -150,7 +155,7 @@ class CliHarnessE2ETests(unittest.TestCase):
         self.assertTrue(any("hello from note" in c["content"] for c in record.chunks if c["type"] == "tool_result"))
 
     def test_resume_rename_mode_and_status(self):
-        with FakeLLMServer([{"content": "first reply"}, {"content": STATUS_JSON}]) as first_server:
+        with FakeLLMServer([{"content": "first reply"}]) as first_server:
             proc, out, err = self.run_cli(first_server, "first question\n/exit\n")
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
 
@@ -159,7 +164,7 @@ class CliHarnessE2ETests(unittest.TestCase):
         self.assertEqual(len(sessions), 1)
         session_id = sessions[0]["session_id"]
 
-        turns = [{"content": "second reply"}, {"content": STATUS_JSON}]
+        turns = [{"content": "second reply"}]
         with FakeLLMServer(turns) as second_server:
             proc, out, err = self.run_cli(
                 second_server,
@@ -199,10 +204,8 @@ class CliHarnessE2ETests(unittest.TestCase):
     def test_compact_replaces_model_context_and_persists_summary(self):
         turns = [
             {"content": "first reply"},
-            {"content": STATUS_JSON},
             {"content": "compressed handoff summary"},
             {"content": "second reply"},
-            {"content": STATUS_JSON},
         ]
         with FakeLLMServer(turns) as server:
             proc, out, err = self.run_cli(
@@ -213,9 +216,9 @@ class CliHarnessE2ETests(unittest.TestCase):
             self.assertIn("[压缩] 上下文已压缩", out)
             self.assertIn("上下文压缩摘要", out)
             self.assertIn("compressed handoff summary", out)
-            self.assertGreaterEqual(len(server.requests), 4)
+            self.assertEqual(len(server.requests), 3)
 
-            compact_request = server.requests[2]
+            compact_request = server.requests[1]
             compact_body = compact_request["body"]
             self.assertFalse(compact_body["stream"])
             self.assertNotIn("tools", compact_body)
@@ -229,7 +232,7 @@ class CliHarnessE2ETests(unittest.TestCase):
             self.assertIn("first question", compact_text)
             self.assertIn("first reply", compact_text)
 
-            next_messages = server.requests[3]["body"]["messages"]
+            next_messages = server.requests[2]["body"]["messages"]
             next_text = "\n".join(
                 str(message.get("content") or "") for message in next_messages
             )
@@ -258,10 +261,8 @@ class CliHarnessE2ETests(unittest.TestCase):
     def test_failed_compact_leaves_active_context_unchanged(self):
         turns = [
             {"content": "first reply"},
-            {"content": STATUS_JSON},
             {"status": 400, "content": "bad request"},
             {"content": "after failure reply"},
-            {"content": STATUS_JSON},
         ]
         with FakeLLMServer(turns) as server:
             proc, out, err = self.run_cli(
@@ -271,9 +272,9 @@ class CliHarnessE2ETests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
             self.assertIn("API错误 [400]", out)
             self.assertNotIn("[压缩] 上下文已压缩", out)
-            self.assertGreaterEqual(len(server.requests), 4)
+            self.assertEqual(len(server.requests), 3)
 
-            messages = server.requests[3]["body"]["messages"]
+            messages = server.requests[2]["body"]["messages"]
             text = "\n".join(
                 str(message.get("content") or "") for message in messages
             )
@@ -293,11 +294,8 @@ class CliHarnessE2ETests(unittest.TestCase):
     def test_retry_continue_and_new_session(self):
         turns = [
             {"content": "first answer"},
-            {"content": STATUS_JSON},
             {"content": "retry answer"},
-            {"content": STATUS_JSON},
             {"content": "continued answer"},
-            {"content": STATUS_JSON},
         ]
         with FakeLLMServer(turns) as server:
             proc, out, err = self.run_cli(
@@ -312,6 +310,7 @@ class CliHarnessE2ETests(unittest.TestCase):
 
             chats = [r for r in server.requests if "tools" in r["body"]]
             self.assertEqual(len(chats), 3, msg=[r["path"] for r in server.requests])
+            self.assertEqual(len(server.requests), 3)
             first_msgs = chats[0]["body"]["messages"]
             self.assertEqual(first_msgs[-1]["role"], "user")
             self.assertEqual(first_msgs[-1]["content"], "first question")
@@ -345,7 +344,7 @@ class CliHarnessE2ETests(unittest.TestCase):
             self.assertEqual(server.requests, [])
 
     def test_eof_exits_cleanly_and_persists(self):
-        with FakeLLMServer([{"content": "eof reply"}, {"content": STATUS_JSON}]) as server:
+        with FakeLLMServer([{"content": "eof reply"}]) as server:
             proc, out, err = self.run_cli(server, "hello before eof\n")
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
             self.assertIn("eof reply", out)
@@ -375,7 +374,6 @@ class CliHarnessE2ETests(unittest.TestCase):
                 ]
             },
             {"content": "终端输出已收到"},
-            {"content": STATUS_JSON},
         ]
         with FakeLLMServer(turns) as server:
             proc, out, err = self.run_cli(server, "run terminal\n/exit\n")

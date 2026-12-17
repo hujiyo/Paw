@@ -166,7 +166,6 @@ compaction.py          一次性上下文摘要请求与摘要消息包装
 mode_prompts.py        default / coding / chatting / learning 提示词
 prompts.py             身份、系统提示词与命令帮助
 web_tools.py           Web 搜索与网页阅读
-autostatus.py          动态状态评估
 branch_executor.py     上下文自动/手动编辑
 context_branch.py      上下文编辑分支
 context_skills.md      上下文编辑技能说明
