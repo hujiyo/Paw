@@ -89,7 +89,7 @@ Copy-Item .\src\backend\config.example.yaml "$HOME\.paw\config.yaml"
 真实配置文件位于 `~/.paw/config.yaml`，字段见 `src/backend/config.example.yaml`，主要分组：
 
 - `identity`：Paw 的名字、用户名与称呼
-- `api`：模型服务地址、密钥、模型名、协议类型（`style`：`auto` / `openai` / `anthropic` / `azure`）、温度、最大输出与厂商私有字段
+- `api`：模型服务地址、密钥、模型名、协议类型（`style`：`auto` / `openai` / `anthropic` / `azure`）、温度、最大输出与厂商私有字段；`api.key_env` 填环境变量名时从该变量读取密钥并优先于 `api.key`，密钥不写入配置
 - `context`：上下文预算 `max_tokens`、保留最近轮次 `keep_recent_turns`、是否显示思维链 `show_reasoning`
 - `workspace`：默认工作目录
 - `terminal`：共享终端的 shell、编码与输出缓冲区

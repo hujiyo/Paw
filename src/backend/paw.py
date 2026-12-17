@@ -33,7 +33,7 @@ def _parse_args() -> argparse.Namespace:
 async def main() -> None:
     args = _parse_args()
 
-    from core.config import config_path, load_config
+    from core.config import config_path, load_config, resolve_api_key
 
     path = config_path()
     if not path.exists():
@@ -42,6 +42,7 @@ async def main() -> None:
         print(f"       请先将 {example} 复制为该文件并填写 API 密钥；也可用 PAW_CONFIG_DIR 指定其他目录。")
     try:
         config = load_config()
+        resolve_api_key(config.api)
     except ValueError as e:
         print(f"[配置] {e}", file=sys.stderr)
         raise SystemExit(1)

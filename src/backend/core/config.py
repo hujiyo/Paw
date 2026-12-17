@@ -36,6 +36,8 @@ class ApiConfig:
     """
 
     key: str = ""
+    # 非空时从该环境变量读取密钥，优先于 key；密钥不落盘
+    key_env: str = ""
     url: str = "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions"
     model: Optional[str] = None
     style: str = "auto"
@@ -224,3 +226,21 @@ def save_config(config: AppConfig) -> None:
     payload = config.to_dict()
     with open(path, "w", encoding="utf-8") as f:
         yaml.safe_dump(payload, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+
+
+def resolve_api_key(api: ApiConfig) -> str:
+    """取出模型接口密钥。
+
+    api.key_env 非空时只从该环境变量读取，此时忽略 api.key；变量未设置
+    或为空就明确报错，不静默回退到配置文件里的明文密钥。
+    """
+    env_name = (api.key_env or "").strip()
+    if env_name:
+        value = (os.environ.get(env_name) or "").strip()
+        if not value:
+            raise ValueError(
+                f"api.key_env 指向的环境变量 {env_name} 未设置或为空；"
+                "请在启动 Paw 的环境中配置它，或改用 api.key"
+            )
+        return value
+    return api.key
