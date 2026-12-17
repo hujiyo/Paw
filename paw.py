@@ -11,6 +11,7 @@ import sys
 import json
 import asyncio
 import argparse
+import signal
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple
@@ -38,6 +39,10 @@ from ui import UI
 from memory import MemoryManager
 from branch_executor import AutoContextManager
 from call import LLMClient, LLMConfig
+from config_utils import resolve_api_key
+from mode_prompts import get_mode_prompt, list_modes_with_meta, normalize_mode
+from session_store import EmptySessionError, SessionStore, has_valid_user_message
+from tool_runtime import run_tool
 
 
 class Paw:
@@ -71,6 +76,7 @@ class Paw:
 
         # 读取配置文件
         config = self._load_config()
+        self.config = config
         _mark("读取 config.yaml")
         
         # 从配置读取身份信息（支持用户自定义名字和称谓）
@@ -93,15 +99,26 @@ class Paw:
         _mark("注册工具")
         
         # API配置（优先级：参数 > config.yaml > 环境变量 > 默认值）
-        self.api_url = api_url or config.get('api', {}).get('url') or os.getenv("API_URL", "http://localhost:1234/v1/chat/completions")
-        self.model = model or config.get('api', {}).get('model') or os.getenv("MODEL", None)
-        self.api_key = api_key or config.get('api', {}).get('key') or os.getenv("OPENAI_API_KEY", None)
+        api_config = config.get('api') or {}
+        self.api_url = api_url or api_config.get('url') or os.getenv("API_URL", "http://localhost:1234/v1/chat/completions")
+        self.model = model or api_config.get('model') or os.getenv("MODEL", None)
+        self.api_key = resolve_api_key(api_config, explicit_key=api_key)
+        self.api_style = api_config.get('style') or "auto"
+        self.api_temperature = float(api_config.get('temperature', 0.7))
+        self.api_max_tokens = int(api_config.get('max_tokens', 8192))
+        self.api_extra_body = api_config.get('extra_body') or {}
+        self.show_reasoning = bool(api_config.get('show_reasoning', True))
+        self.tool_timeout = float((config.get('tool_execution') or {}).get('timeout', 30.0))
         
         # LLM 客户端（统一的 API 调用）
         self.llm = LLMClient(LLMConfig(
             api_url=self.api_url,
             model=self.model,
-            api_key=self.api_key
+            api_key=self.api_key,
+            style=self.api_style,
+            temperature=self.api_temperature,
+            max_tokens=self.api_max_tokens,
+            extra_body=self.api_extra_body,
         ))
         
         # Web 工具（需要 API 配置来生成摘要）
@@ -128,6 +145,14 @@ class Paw:
         # 会话ID（用于记忆整理）
         import uuid
         self.session_id = str(uuid.uuid4())[:8]
+        self.current_session_id: Optional[str] = None
+        self.current_mode: str = 'default'
+        self.session_store = SessionStore()
+        self._startup_resume = None
+        self._background_tasks = set()
+        self._turn_active = False
+        self._stop_requested = False
+        self._main_task = None
         
         # 上下文分支管理器（延迟初始化，等API配置确定后）
         self.context_manager = None
@@ -146,7 +171,8 @@ class Paw:
     
     def _load_config(self) -> dict:
         """加载config.yaml配置文件"""
-        config_path = Path(__file__).parent / "config.yaml"
+        override = os.getenv("PAW_CONFIG_PATH")
+        config_path = Path(override).expanduser() if override else Path(__file__).parent / "config.yaml"
         if config_path.exists():
             try:
                 with open(config_path, 'r', encoding='utf-8') as f:
@@ -156,6 +182,200 @@ class Paw:
                 return {}
         return {}
     
+    # ==================== 会话持久化 ====================
+
+    def _new_session_meta(self) -> Dict[str, Any]:
+        return self.session_store.new_session(
+            workspace_dir=str(self.workspace_dir),
+            model=self.model,
+            mode=self.current_mode,
+        )
+
+    def _ensure_session_id(self) -> str:
+        if not self.current_session_id:
+            self.current_session_id = self._new_session_meta()["session_id"]
+        return self.current_session_id
+
+    def _persist_session(self, allow_empty: bool = False) -> Optional[Dict[str, Any]]:
+        """保存当前会话并返回元数据；没有有效用户消息时不创建记录。"""
+        if not self.current_session_id:
+            if not allow_empty and not has_valid_user_message(self.chunk_manager):
+                return None
+            self._ensure_session_id()
+        try:
+            meta = self.session_store.save(
+                self.chunk_manager,
+                self.current_session_id,
+                workspace_dir=str(self.workspace_dir),
+                model=self.model,
+                mode=self.current_mode,
+                allow_empty=allow_empty,
+            )
+        except EmptySessionError:
+            return None
+        except Exception as e:
+            self.ui.print_error(f"[会话] 保存失败: {e}")
+            return None
+        self.session_id = meta["session_id"]
+        return meta
+
+    def _start_new_session(self, save_current: bool = True) -> None:
+        """结束当前会话状态并准备一个延迟落库的新会话。"""
+        if save_current:
+            self._persist_session()
+        if getattr(self, "tools", None) is not None and self.tools.async_shell.is_shell_open():
+            self.tools.close()
+        self.tools._todo_plan = []
+        self.chunk_manager.clear()
+        self.current_session_id = self._new_session_meta()["session_id"]
+        self.system_prompt = self._create_system_prompt()
+        if self.memory_manager is not None:
+            self.memory_manager.clear_recalled()
+        if self.context_manager is not None:
+            self.context_manager.branch_manager.main_chunk_manager = self.chunk_manager
+
+    def _resolve_session_id(self, query: str) -> Optional[str]:
+        query = (query or "").strip()
+        if not query:
+            return None
+        sessions = self.session_store.list_sessions(limit=1000)
+        for session in sessions:
+            if session["session_id"] == query:
+                return query
+        matches = [s["session_id"] for s in sessions if s["session_id"].startswith(query)]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            self.ui.print_error(
+                f"[会话] ID 前缀 {query} 不唯一: " + ", ".join(matches[:5])
+            )
+        else:
+            self.ui.print_error(f"[会话] 不存在: {query}")
+        return None
+
+    def _show_sessions(self) -> None:
+        sessions = self.session_store.list_sessions(limit=100)
+        if not sessions:
+            self.ui.print_dim("[会话] 还没有保存的会话")
+            return
+        self.ui.print_dim("[会话] 已保存的会话（* 为当前会话）:")
+        for item in sessions:
+            marker = "*" if item["session_id"] == self.current_session_id else " "
+            updated = item["updated_at"][5:16].replace("T", " ")
+            model = item.get("model") or "未记录模型"
+            self.ui.print_dim(
+                f" {marker} {item['session_id']}  {item['title']}  "
+                f"[{item['turn_count']} 轮 · {model} · {item['mode']} · {updated}]"
+            )
+
+    def _restore_todo_state(self) -> None:
+        """从当前上下文的最后一次 update_plan 结果恢复计划状态。"""
+        plan = []
+        for chunk in self.chunk_manager.chunks:
+            if chunk.chunk_type != ChunkType.TOOL_RESULT:
+                continue
+            if chunk.metadata.get("name") != "update_plan":
+                continue
+            try:
+                payload = json.loads(chunk.content)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if isinstance(payload, dict) and isinstance(payload.get("plan"), list):
+                plan = payload["plan"]
+        self.tools._todo_plan = plan
+
+    def _load_session(self, session_id: str) -> bool:
+        record = self.session_store.load(session_id)
+        if record is None:
+            self.ui.print_error(f"[会话] 不存在: {session_id}")
+            return False
+        workspace = None
+        if record.workspace_dir:
+            workspace = Path(record.workspace_dir).expanduser().resolve()
+            if not workspace.exists():
+                self.ui.print_error(f"[会话] 原工作目录不存在: {workspace}")
+                return False
+        try:
+            restored = ChunkManager.from_json(
+                record.chunks,
+                max_tokens=self.chunk_manager.max_tokens,
+                tools_schema=TOOLS_SCHEMA,
+            )
+        except (TypeError, ValueError) as e:
+            self.ui.print_error(f"[会话] 无法恢复 {session_id}: {e}")
+            return False
+        try:
+            mode = normalize_mode(record.mode or "default")
+        except (TypeError, ValueError) as e:
+            self.ui.print_error(f"[会话] 模式记录无效，使用 default: {e}")
+            mode = "default"
+
+        self._persist_session()
+        if self.tools.async_shell.is_shell_open():
+            self.tools.close()
+
+        self.chunk_manager = restored
+        self.current_session_id = record.session_id
+        self.current_mode = mode
+        if record.model:
+            self.model = record.model
+            self.llm.config.model = record.model
+        if workspace is not None and workspace != self.workspace_dir:
+            self.workspace_dir = workspace
+            self.workspace_name = workspace.name
+            self.tools.sandbox_dir = workspace
+            if self.memory_manager is not None:
+                self.memory_manager.project_path = workspace
+                self.memory_manager.project_dir = workspace / ".paw"
+                self.memory_manager.project_conventions_file = self.memory_manager.project_dir / "conventions.yaml"
+                self.memory_manager.reload_rules()
+        self.system_prompt = self._create_system_prompt()
+        if self.autostatus is not None:
+            self.autostatus.model = self.model
+        if self.context_manager is not None:
+            self.context_manager.branch_manager.main_chunk_manager = self.chunk_manager
+            self.context_manager.executor_config.model = self.model
+        self._refresh_shell_chunk()
+        self._restore_todo_state()
+        self.ui.refresh_conversation_history(
+            self.chunk_manager.chunks,
+            self.model,
+            self.autostatus.current_state if self.autostatus else None,
+        )
+        self.ui.print_dim(f"[会话] 已加载 {record.session_id}: {record.title}")
+        return True
+
+    def _change_mode(self, value: str) -> bool:
+        try:
+            mode = normalize_mode(value)
+        except (TypeError, ValueError) as e:
+            self.ui.print_error(f"[模式] {e}")
+            return False
+        self.current_mode = mode
+        self.system_prompt = self._create_system_prompt()
+        self._persist_session()
+        self.ui.print_dim(f"[模式] 已切换为 {mode}")
+        return True
+
+    def _show_status(self) -> None:
+        self.ui.print_dim(
+            f"[状态] 会话: {self.current_session_id or '未开始'} | 工作目录: {self.workspace_dir}"
+        )
+        self.ui.print_dim(
+            f"[状态] 模型: {self.model} | 模式: {self.current_mode} | "
+            f"上下文: {self.chunk_manager.current_tokens}/{self.chunk_manager.max_tokens} tokens | "
+            f"语块: {len(self.chunk_manager.chunks)}"
+        )
+
+    def _handle_sigint(self, signum, frame) -> None:
+        """生成中把 Ctrl+C 转为当前轮次的停止请求；空闲时取消输入。"""
+        if self._turn_active:
+            self._stop_requested = True
+            if self._main_task is not None:
+                self._main_task.cancel()
+            return
+        raise KeyboardInterrupt
+
     def _create_system_prompt(self, include_state: bool = False) -> str:
         """创建系统提示词 - 第一人称视角
         
@@ -182,6 +402,16 @@ class Paw:
         
         # 组合基础系统提示词
         prompt = main_prompt
+
+        # 注入当前对话模式的附加提示词
+        mode_prompt = get_mode_prompt(self.current_mode)
+        if mode_prompt:
+            prompt = prompt + "\n\n" + mode_prompt
+
+        # 注入可用 Skill 清单（正文在模型调用 load_skill 时再读取）
+        skills_prompt = self.tools.get_skills_prompt()
+        if skills_prompt:
+            prompt = prompt + "\n\n" + skills_prompt
         
         # 注入记忆（如果有）
         if self.memory_manager is not None:
@@ -498,30 +728,67 @@ class Paw:
                 "finish_reason": str
             }
         """
-        # 用于跟踪是否有内容输出（控制换行）
+        # 用于跟踪流式输出的实际内容与控制换行
         has_content = [False]
         last_chunk = ['']
-        
+        accumulated = ['']
+        reasoning_started = [False]
+        content_started = [False]
+
+        def on_reasoning(text: str):
+            """流式推理回调：只展示，不写入会话上下文。"""
+            if not self.show_reasoning or not text:
+                return
+            if not reasoning_started[0]:
+                reasoning_started[0] = True
+                self.ui.print_reasoning("\n思考: " + text, end='', flush=True)
+            else:
+                self.ui.print_reasoning(text, end='', flush=True)
+
         def on_content(text: str):
             """流式内容回调"""
+            if reasoning_started[0] and not content_started[0]:
+                print()
+            content_started[0] = True
             if not has_content[0]:
                 has_content[0] = True
             last_chunk[0] = text
+            accumulated[0] += text
             self.ui.print_assistant(text, end='', flush=True)
         
         # 使用统一的 LLM 客户端（传入当前 model，因为可能在运行时选择）
-        response = await self.llm.chat(
-            messages,
-            model=self.model,
-            tools=TOOLS_SCHEMA,
-            tool_choice="auto",
-            temperature=0.7,
-            max_tokens=4000,
-            stream=True,
-            on_content=on_content
-        )
+        try:
+            response = await self.llm.chat(
+                messages,
+                model=self.model,
+                tools=TOOLS_SCHEMA,
+                tool_choice="auto",
+                temperature=self.api_temperature,
+                max_tokens=self.api_max_tokens,
+                stream=True,
+                on_content=on_content,
+                on_reasoning=on_reasoning,
+            )
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            task = asyncio.current_task()
+            if task is not None and hasattr(task, "uncancel"):
+                while task.cancelling():
+                    task.uncancel()
+            if reasoning_started[0] and not content_started[0]:
+                print()
+            if has_content[0] and last_chunk[0] and not last_chunk[0].endswith('\n'):
+                print()
+            self.ui.print_dim("[已停止]")
+            return {
+                "role": "assistant",
+                "content": accumulated[0] or None,
+                "tool_calls": [],
+                "finish_reason": "stopped",
+            }
         
         # 处理换行（只有当最后一行不是换行符时才打印换行）
+        if reasoning_started[0] and not content_started[0]:
+            print()
         if has_content[0] and last_chunk[0] and not last_chunk[0].endswith('\n'):
             print()
         
@@ -560,13 +827,9 @@ class Paw:
                 error_msg = ToolPrompts.get_error_messages()["unknown_tool"].format(tool_name=tool_name)
                 return {"success": False, "error": error_msg}
             
-            # 调用工具的 handler（支持同步和异步）
+            # 同步 handler 在线程中运行，协程 handler 在当前循环运行，两者都有超时
             handler = tool_config.handler
-            result = handler(**args)
-            
-            # 如果是协程（异步函数），需要 await
-            if asyncio.iscoroutine(result):
-                result = await result
+            result = await run_tool(handler, args, timeout=self.tool_timeout, name=tool_name)
             
             # Shell 工具特殊处理：刷新终端 chunk
             if tool_config.category == "shell":
@@ -607,7 +870,7 @@ class Paw:
                 return result
                 
         except Exception as e:
-            return {"success": False, "error": str(e)}
+            return {"success": False, "error": f"{type(e).__name__}: {e}"}
     
     def _estimate_tokens(self, messages: List[Dict]) -> int:
         """估算token数量"""
@@ -626,6 +889,9 @@ class Paw:
     
     def _show_memory_status(self):
         """显示记忆系统状态"""
+        if self.memory_manager is None:
+            self.ui.print_dim("[记忆] 记忆系统未启用")
+            return
         stats = self.memory_manager.get_stats()
         
         print("\n" + "="*50)
@@ -664,6 +930,8 @@ class Paw:
         """保存一轮对话到记忆系统"""
         if not user_message or not assistant_message:
             return
+        if self.memory_manager is None:
+            return
         # 过滤掉系统消息
         if user_message.startswith("[系统"):
             return
@@ -671,10 +939,9 @@ class Paw:
             # 新记忆后端可能需要异步保存（LM Studio embeddings + SQLite）
             # 这里保持接口不阻塞主流程：失败则降级跳过
             if hasattr(self.memory_manager, "save_conversation_async"):
-                asyncio.create_task(self.memory_manager.save_conversation_async(
-                    user_message=user_message,
-                    assistant_message=assistant_message
-                ))
+                task = asyncio.create_task(self._save_conversation_async(user_message, assistant_message))
+                self._background_tasks.add(task)
+                task.add_done_callback(self._background_tasks.discard)
             else:
                 self.memory_manager.save_conversation(
                     user_message=user_message,
@@ -682,11 +949,71 @@ class Paw:
                 )
         except Exception as e:
             self.ui.print_dim(f"[Memory] 保存对话失败: {e}")
+
+    async def _save_conversation_async(self, user_message: str, assistant_message: str) -> None:
+        try:
+            await self.memory_manager.save_conversation_async(
+                user_message=user_message,
+                assistant_message=assistant_message,
+            )
+        except Exception as e:
+            self.ui.print_dim(f"[Memory] 保存对话失败: {e}")
     
-    async def process_input(self, user_input: str) -> str:
+    def _drop_pending_tool_calls(self, pending_ids: List[str]) -> None:
+        """移除尚未完成的工具调用，避免留下没有结果的 tool_calls。"""
+        pending = {call_id for call_id in pending_ids if call_id}
+        if not pending:
+            return
+        for chunk in reversed(self.chunk_manager.chunks):
+            if chunk.chunk_type != ChunkType.ASSISTANT:
+                continue
+            calls = chunk.metadata.get("tool_calls")
+            if not calls:
+                continue
+            remaining = [tc for tc in calls if tc.get("id") not in pending]
+            if remaining:
+                chunk.metadata["tool_calls"] = remaining
+            else:
+                chunk.metadata.pop("tool_calls", None)
+            return
+
+    async def retry_turn(self, turn_index: Optional[int] = None) -> bool:
+        """重试指定用户轮次（从 0 开始），默认最后一轮。"""
+        turns = [
+            (index, chunk)
+            for index, chunk in enumerate(self.chunk_manager.chunks)
+            if chunk.chunk_type == ChunkType.USER
+            and chunk.content.strip()
+            and not chunk.content.startswith("[系统")
+        ]
+        if not turns:
+            self.ui.print_dim("[重试] 还没有可重试的用户消息")
+            return False
+        if turn_index is None:
+            position, chunk = turns[-1]
+        else:
+            if turn_index < 0 or turn_index >= len(turns):
+                self.ui.print_error(f"[重试] 轮次超出范围，可用 0..{len(turns) - 1}")
+                return False
+            position, chunk = turns[turn_index]
+        user_text = chunk.content
+        self.chunk_manager.delete_chunks_from(position + 1)
+        self._restore_todo_state()
+        self._persist_session()
+        self.ui.refresh_conversation_history(
+            self.chunk_manager.chunks,
+            self.model,
+            self.autostatus.current_state if self.autostatus else None,
+        )
+        await self.process_input(user_text, add_user=False)
+        return True
+
+    async def process_input(self, user_input: str, add_user: bool = True) -> str:
         """处理用户输入 - 完全符合OpenAI Function Calling标准"""
         # 0. 添加用户输入
-        self.chunk_manager.add_user_input(user_input)
+        if add_user:
+            self.chunk_manager.add_user_input(user_input)
+            self._persist_session()
         
         # 1. 生命值递减：衰减已有记忆
         try:
@@ -725,6 +1052,7 @@ class Paw:
         # 2. 主循环（无步数限制）
         step_count = 0
         final_response = ""
+        turn_finish_reason = "stop"
         no_action_count = 0  # 连续无工具调用计数
         
         while True:
@@ -756,12 +1084,23 @@ class Paw:
             # 提取内容和工具调用
             content = assistant_message.get("content")
             tool_calls = assistant_message.get("tool_calls")
+            turn_finish_reason = assistant_message.get("finish_reason", "stop")
+
+            if turn_finish_reason == "error":
+                self.ui.print_error(content or "模型请求失败")
+                self._persist_session()
+                return ""
             
             
             # 添加assistant消息到chunk_manager（不包含recall，保持历史干净）
-            self.chunk_manager.add_assistant_response(content, tool_calls=tool_calls)
+            if content or tool_calls:
+                self.chunk_manager.add_assistant_response(content, tool_calls=tool_calls)
+                self._persist_session()
             if content:
                 final_response = content
+
+            if turn_finish_reason == "stopped":
+                break
             
             # 注意：响应已在_call_llm_with_tools中流式显示
             
@@ -784,8 +1123,14 @@ class Paw:
                         if function_args is not None:
                             self.ui.print_dim("已自动修复 JSON 格式")
                         else:
-                            # 无法修复，跳过此工具调用
+                            # 无法修复时仍要补上 tool 结果，保证 tool_calls 协议完整
                             self.ui.print_error(f"跳过工具调用: {function_name}")
+                            self.chunk_manager.add_tool_result(
+                                f"错误: 工具参数不是合法 JSON: {e}",
+                                tool_call_id=tool_call_id,
+                                tool_name=function_name,
+                            )
+                            self._persist_session()
                             continue
                     
                     # 显示工具调用（简洁格式，紧凑排列）
@@ -793,10 +1138,22 @@ class Paw:
                     self.ui.show_tool_start(function_name, args_str)
                     
                     # 执行工具
-                    result = await self._execute_tool({
-                        "tool": function_name,
-                        "args": function_args
-                    })
+                    try:
+                        result = await self._execute_tool({
+                            "tool": function_name,
+                            "args": function_args
+                        })
+                    except (KeyboardInterrupt, asyncio.CancelledError):
+                        task = asyncio.current_task()
+                        if task is not None and hasattr(task, "uncancel"):
+                            while task.cancelling():
+                                task.uncancel()
+                        pending_ids = [tc.get("id") for tc in tool_calls[i:]]
+                        self._drop_pending_tool_calls(pending_ids)
+                        self._persist_session()
+                        self.ui.print_dim("[已停止]")
+                        turn_finish_reason = "stopped"
+                        break
                     
                     # 获取工具执行结果
                     success = result.get("success", False)
@@ -826,6 +1183,7 @@ class Paw:
                         tool_name=function_name,
                         max_call_pairs=max_call_pairs
                     )
+                    self._persist_session()
                     
                     # 如果是 Shell 相关工具，移动 Shell chunk 到末尾
                     # 确保 Shell Output 出现在 Tool Result 之后（作为下一轮对话的开始）
@@ -838,6 +1196,8 @@ class Paw:
                         "tool": function_name,
                         "success": success
                     })
+                if turn_finish_reason == "stopped":
+                    break
             
             # 检查是否完成
             if not tool_calls:
@@ -851,11 +1211,11 @@ class Paw:
                 no_action_count = 0
         
         # 保存对话到记忆系统
-        if final_response and not user_input.startswith("[系统"):
+        if final_response and not user_input.startswith("[系统") and turn_finish_reason not in ("error", "stopped"):
             self._save_conversation(user_input, final_response)
         
         # 评估状态（使用独立的API调用）
-        if self.autostatus is not None:
+        if self.autostatus is not None and turn_finish_reason not in ("error", "stopped"):
             try:
                 # 只保留最近5个工具结果
                 if len(self.last_tool_results) > 5:
@@ -874,41 +1234,15 @@ class Paw:
                 # 状态评估失败不影响主流程
                 pass
         
+        self._persist_session()
         return final_response
     
     async def _fetch_available_models(self) -> List[str]:
         """获取API可用的模型列表"""
         try:
-            # 准备请求头
-            headers = {}
-            if self.api_key:
-                headers["Authorization"] = f"Bearer {self.api_key}"
-            
-            # 提取base URL（去掉/chat/completions）
-            base_url = self.api_url.replace("/chat/completions", "")
-            # 智谱AI的模型列表端点
-            if "bigmodel.cn" in base_url:
-                models_url = f"{base_url.replace('/v4', '')}/v4/models"
-            else:
-                models_url = f"{base_url.replace('/v1', '')}/v1/models"
-            
-            async with aiohttp.ClientSession() as session:
-                async with session.get(
-                    models_url, 
-                    headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=10)
-                ) as response:
-                    if response.status == 200:
-                        data = await response.json()
-                        # 智谱AI返回格式: {"data": [{"id": "model_name"}, ...]}
-                        models = [m["id"] for m in data.get("data", [])]
-                        return models
-                    else:
-                        error_text = await response.text()
-                        self.ui.print_dim(f"模型检测失败 ({response.status}): {error_text[:100]}")
-                        return []
+            return await self.llm.list_models(self.model or "")
         except Exception as e:
-            self.ui.print_dim(f"无法获取模型列表: {e}")
+            self.ui.print_dim(f"模型检测失败: {e}")
             return []
     
     async def _enter_edit_mode(self):
@@ -965,6 +1299,7 @@ class Paw:
         
         # 退出编辑模式，备用屏幕已自动恢复主屏幕
         # 重新渲染对话历史，同步编辑后的内容到主屏幕
+        self._persist_session()
         self.ui.refresh_conversation_history(
             self.chunk_manager.chunks,
             self.model,
@@ -977,6 +1312,9 @@ class Paw:
         Args:
             search_keyword: 搜索关键词（可选，用于过滤显示）
         """
+        if self.memory_manager is None:
+            self.ui.print_dim("[记忆] 记忆系统未启用")
+            return
         current_index = 0
         
         while True:
@@ -1091,6 +1429,7 @@ class Paw:
         except Exception as e:
             self.ui.print_error(f"上下文优化失败: {e}")
         
+        self._persist_session()
         self.ui.print_dim("="*50 + "\n")
     
     def _show_context_stats(self):
@@ -1169,6 +1508,8 @@ class Paw:
         # 如果没有指定模型，自动选择
         if not self.model:
             self.model = await self._select_model()
+        if self.model:
+            self.llm.config.model = self.model
             
         # 模型选择完毕，清屏准备进入主界面
         self.ui.clear_screen()
@@ -1208,21 +1549,43 @@ class Paw:
                     embedding_model=embedding_model,
                     embeddings_url=embeddings_url,
                     embeddings_model=embeddings_model,
-                    embeddings_api_key=self.api_key
+                    embeddings_api_key=self.api_key,
+                    recall_config=config.get('recall'),
                 )
                 # 记忆系统初始化完成后，重建 system_prompt 以注入记忆
                 self.system_prompt = self._create_system_prompt()
             except Exception as e:
                 self.ui.print_error(f"[Memory] 初始化失败，将以无记忆模式运行: {e}")
                 self.memory_manager = None
+
+        # 按命令行的 --resume 恢复指定会话或最近的会话
+        resume_target = getattr(self, "_startup_resume", None)
+        if resume_target:
+            if resume_target == "__latest__":
+                meta = self.session_store.latest()
+                if meta:
+                    self._load_session(meta["session_id"])
+                else:
+                    self.ui.print_dim("[会话] 没有可恢复的会话")
+            else:
+                resolved = self._resolve_session_id(resume_target)
+                if resolved:
+                    self._load_session(resolved)
         
+        # 生成中的第一下 Ctrl+C 只取消当前轮次；空闲时由处理器直接取消输入
+        self._main_task = asyncio.current_task()
+        try:
+            signal.signal(signal.SIGINT, self._handle_sigint)
+        except (ValueError, OSError):
+            pass
+
         # 主循环
         while True:
             try:
                 # 获取用户输入
                 user_input = self.ui.get_user_input()
                 
-                if user_input.lower() in ['exit', 'quit', 'bye']:
+                if user_input.lower() in ['exit', 'quit', 'bye', '/exit', '/quit', '/bye']:
                     self.ui.print_goodbye()
                     break
                 
@@ -1241,7 +1604,28 @@ class Paw:
                 
                 # 特殊命令
                 if user_input == '/clear':
-                    self.clear_history()
+                    self._start_new_session(save_current=True)
+                    status_msg = UIPrompts.get_status_messages()["history_cleared"]
+                    self.ui.refresh_conversation_history(
+                        self.chunk_manager.chunks,
+                        self.model,
+                        self.autostatus.current_state if self.autostatus else None,
+                    )
+                    self.ui.print_dim(status_msg)
+                    continue
+
+                if user_input == '/new':
+                    self._start_new_session(save_current=True)
+                    self.ui.refresh_conversation_history(
+                        self.chunk_manager.chunks,
+                        self.model,
+                        self.autostatus.current_state if self.autostatus else None,
+                    )
+                    self.ui.print_dim(f"[会话] 已开始新会话 {self.current_session_id}")
+                    continue
+
+                if user_input == '/help':
+                    self.ui.show_command_help(UIPrompts.get_command_help())
                     continue
                 
                 if user_input == '/chunks':
@@ -1260,7 +1644,13 @@ class Paw:
                     # 重新选择模型（使用备用屏幕，退出后恢复对话历史）
                     new_model = await self._select_model(use_alternate_screen=True)
                     self.model = new_model
+                    self.llm.config.model = new_model
+                    if self.autostatus is not None:
+                        self.autostatus.model = new_model
+                    if self.context_manager is not None:
+                        self.context_manager.executor_config.model = new_model
                     self.ui.show_model_selected(self.model)
+                    self._persist_session()
                     continue
                 
                 if user_input == '/messages':
@@ -1285,8 +1675,11 @@ class Paw:
                     continue
                 
                 if user_input == '/save':
-                    # /save 命令已废弃，对话会自动保存
-                    self.ui.print_dim("[提示] 对话已自动保存，无需手动操作")
+                    meta = self._persist_session()
+                    if meta:
+                        self.ui.print_dim(f"[会话] 已保存 {meta['session_id']}: {meta['title']}")
+                    else:
+                        self.ui.print_dim("[会话] 没有可保存的对话内容")
                     continue
                 
                 if user_input == '/context' or user_input == '/ctx':
@@ -1298,6 +1691,100 @@ class Paw:
                     # 显示上下文管理统计
                     self._show_context_stats()
                     continue
+
+                if user_input.startswith('/mode'):
+                    parts = user_input.split(maxsplit=1)
+                    if len(parts) == 1:
+                        self.ui.print_dim(f"[模式] 当前模式: {self.current_mode}")
+                        for item in list_modes_with_meta():
+                            self.ui.print_dim(
+                                f"  {item['name']}: {item['label']} — {item['desc']}"
+                            )
+                    else:
+                        self._change_mode(parts[1].strip())
+                    continue
+
+                if user_input == '/sessions':
+                    self._show_sessions()
+                    continue
+
+                if user_input.startswith('/load'):
+                    parts = user_input.split(maxsplit=1)
+                    if len(parts) == 1:
+                        self.ui.print_dim("用法: /load <会话ID或唯一前缀>（输入 /sessions 查看）")
+                        continue
+                    resolved = self._resolve_session_id(parts[1].strip())
+                    if resolved:
+                        self._load_session(resolved)
+                    continue
+
+                if user_input.startswith('/delete-session'):
+                    parts = user_input.split(maxsplit=1)
+                    if len(parts) == 1:
+                        self.ui.print_dim("用法: /delete-session <会话ID或唯一前缀>")
+                        continue
+                    resolved = self._resolve_session_id(parts[1].strip())
+                    if not resolved:
+                        continue
+                    was_current = resolved == self.current_session_id
+                    deleted = self.session_store.delete(resolved)
+                    if not deleted:
+                        self.ui.print_error(f"[会话] 删除失败或不存在: {resolved}")
+                        continue
+                    self.ui.print_dim(f"[会话] 已删除 {resolved}")
+                    if was_current:
+                        self._start_new_session(save_current=False)
+                        self.ui.refresh_conversation_history(
+                            self.chunk_manager.chunks,
+                            self.model,
+                            self.autostatus.current_state if self.autostatus else None,
+                        )
+                    continue
+
+                if user_input.startswith('/rename'):
+                    parts = user_input.split(maxsplit=1)
+                    if len(parts) == 1:
+                        self.ui.print_dim("用法: /rename <新标题>")
+                        continue
+                    if not self.current_session_id:
+                        self.ui.print_dim("[会话] 当前会话尚未保存")
+                        continue
+                    try:
+                        meta = self.session_store.rename(self.current_session_id, parts[1].strip())
+                        self.ui.print_dim(f"[会话] 已重命名为: {meta['title']}")
+                    except Exception as e:
+                        self.ui.print_error(f"[会话] 重命名失败: {e}")
+                    continue
+
+                if user_input == '/status':
+                    self._show_status()
+                    continue
+
+                if user_input == '/retry' or user_input.startswith('/retry '):
+                    parts = user_input.split(maxsplit=1)
+                    turn_index: Optional[int] = None
+                    if len(parts) == 2:
+                        try:
+                            turn_index = int(parts[1])
+                        except ValueError:
+                            self.ui.print_error("用法: /retry [轮次序号，从 0 开始]")
+                            continue
+                    self._turn_active = True
+                    try:
+                        await self.retry_turn(turn_index)
+                    finally:
+                        self._turn_active = False
+                    self._stop_requested = False
+                    continue
+
+                if user_input == '/continue':
+                    self._turn_active = True
+                    try:
+                        await self.process_input("[系统提示: 请继续你之前的回复，不要重复已经说过的内容]")
+                    finally:
+                        self._turn_active = False
+                    self._stop_requested = False
+                    continue
                 
                 if user_input.startswith('/'):
                     help_msg = UIPrompts.get_command_help()
@@ -1305,14 +1792,41 @@ class Paw:
                     continue
                 
                 # 处理正常输入
-                await self.process_input(user_input)
+                self._turn_active = True
+                try:
+                    await self.process_input(user_input)
+                finally:
+                    self._turn_active = False
+                self._stop_requested = False
                 
             except KeyboardInterrupt:
                 interrupted_msg = UIPrompts.get_startup_messages()["interrupted"]
                 self.ui.print_dim(interrupted_msg)
+                continue
+            except EOFError:
+                self.ui.print_goodbye()
                 break
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if task is not None and hasattr(task, "uncancel"):
+                    while task.cancelling():
+                        task.uncancel()
+                if not self._stop_requested:
+                    raise
+                self._stop_requested = False
+                self._persist_session()
+                self.ui.print_dim("[已停止]")
+                continue
             except Exception as e:
                 self.ui.print_error(f"Error: {e}")
+
+        self._persist_session()
+        if self._background_tasks:
+            _, pending = await asyncio.wait(self._background_tasks, timeout=3.0)
+            for task in pending:
+                task.cancel()
+        if self.tools.async_shell.is_shell_open():
+            self.tools.close()
 
 
 async def main():
@@ -1342,6 +1856,14 @@ async def main():
         action='store_true',
         help='使用极简模式'
     )
+    parser.add_argument(
+        '--resume',
+        nargs='?',
+        const='__latest__',
+        default=None,
+        metavar='SESSION_ID',
+        help='恢复最近的会话，或恢复指定会话ID（也支持唯一前缀）'
+    )
     args = parser.parse_args()
     
     # 确定工作目录: 命令行参数 > PAW_HOME 环境变量
@@ -1361,10 +1883,16 @@ async def main():
         return
     
     # 创建并运行Paw
-    paw = Paw(workspace_dir=workspace_dir, minimal=args.minimal)
+    try:
+        paw = Paw(workspace_dir=workspace_dir, minimal=args.minimal)
+        paw._startup_resume = args.resume
+    except ValueError as e:
+        print(f"[配置] {e}", file=sys.stderr)
+        return 1
     await paw.run()
+    return 0
 
 
 if __name__ == "__main__":
     # 标准启动
-    asyncio.run(main())
+    raise SystemExit(asyncio.run(main()))

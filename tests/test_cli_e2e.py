@@ -1,0 +1,271 @@
+"""通过本机回环假模型服务验证真实 CLI 子进程的端到端行为。"""
+
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+from chunk_system import ChunkType
+from session_store import SessionStore
+from tests.fake_llm_server import FakeLLMServer
+
+
+REPO = Path(__file__).resolve().parents[1]
+STATUS_JSON = '{"cognitive_load":"medium","execution_mode":"exploring","confidence":0.7,"recent_focus":"测试"}'
+ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
+
+
+def plain(text: str) -> str:
+    return ANSI_RE.sub("", text).replace("\r", "")
+
+
+def make_config(server: FakeLLMServer, *, key_env="PAW_E2E_KEY") -> dict:
+    return {
+        "identity": {"name": "Paw", "username": "e2e", "honey": "tester"},
+        "api": {
+            "key": "",
+            "key_env": key_env,
+            "url": f"{server.base_url}/chat/completions",
+            "model": "fake-model",
+            "style": "openai",
+            "temperature": 0.2,
+            "max_tokens": 321,
+            "show_reasoning": True,
+            "extra_body": {},
+        },
+        "embeddings": {
+            "url": f"{server.base_url}/embeddings",
+            "model": "fake-embed",
+        },
+        "recall": {"enabled": False, "threshold": 0.36},
+        "terminal": {"shell": "powershell", "encoding": "utf-8", "buffer_size": 24},
+        "tool_execution": {"timeout": 2.0},
+        "web": {"search_engine": "duckduckgo", "max_results": 5, "page_size": 4096, "use_jina_reader": False},
+        "system": {"chunk_size": 64000},
+    }
+
+
+class CliHarnessE2ETests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="paw-e2e-")
+        root = Path(self.tmp.name)
+        self.home = root / "home"
+        self.work = root / "work"
+        self.home.mkdir()
+        self.work.mkdir()
+        self.config_path = root / "config.yaml"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, server, stdin, *, args=(), key="test-key-123", key_env="PAW_E2E_KEY"):
+        self.config_path.write_text(
+            yaml.safe_dump(make_config(server, key_env=key_env), allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
+        env = os.environ.copy()
+        env.update(
+            {
+                "PAW_CONFIG_PATH": str(self.config_path),
+                "PAW_HOME": str(self.work),
+                "USERPROFILE": str(self.home),
+                "HOME": str(self.home),
+                "PYTHONIOENCODING": "utf-8",
+                "PYTHONUTF8": "1",
+            }
+        )
+        env.pop("PAW_E2E_ABSENT", None)
+        if key is None:
+            env.pop(key_env, None)
+        else:
+            env[key_env] = key
+        proc = subprocess.run(
+            [sys.executable, "paw.py", str(self.work), *args],
+            cwd=REPO,
+            env=env,
+            input=stdin,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=40,
+        )
+        return proc, plain(proc.stdout), plain(proc.stderr)
+
+    def session_store(self):
+        return SessionStore(self.home / ".paw" / "sessions" / "sessions.sqlite3")
+
+    def test_streaming_reasoning_tool_call_and_autosave(self):
+        (self.work / "note.txt").write_text("hello from note", encoding="utf-8")
+        turns = [
+            {
+                "reasoning": "先读文件",
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "call_read_1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": '{"file_path":"note.txt"}',
+                        },
+                    }
+                ],
+            },
+            {"reasoning": "整理文件内容", "content": "文件里是: hello from note"},
+            {"content": STATUS_JSON},
+        ]
+        with FakeLLMServer(turns) as server:
+            proc, out, err = self.run_cli(server, "请读一下 note.txt\n/sessions\n/save\n/exit\n")
+
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("思考: 先读文件", out)
+            self.assertIn("read_file", out)
+            self.assertIn("文件里是: hello from note", out)
+            self.assertIn("[会话] 已保存", out)
+            self.assertGreaterEqual(len(server.requests), 2)
+
+            first = server.requests[0]
+            self.assertEqual(first["headers"].get("Authorization"), "Bearer test-key-123")
+            self.assertEqual(first["body"]["model"], "fake-model")
+            self.assertEqual(first["body"]["temperature"], 0.2)
+            self.assertEqual(first["body"]["max_tokens"], 321)
+            self.assertTrue(first["body"]["stream"])
+
+            second = server.requests[1]
+            tool_messages = [m for m in second["body"]["messages"] if m.get("role") == "tool"]
+            self.assertTrue(tool_messages, msg=second["body"])
+            self.assertIn("hello from note", str(tool_messages[0].get("content", "")))
+
+        store = self.session_store()
+        sessions = store.list_sessions()
+        self.assertEqual(len(sessions), 1)
+        record = store.load(sessions[0]["session_id"])
+        types = [chunk["type"] for chunk in record.chunks]
+        self.assertIn(ChunkType.USER.value, types)
+        self.assertIn(ChunkType.TOOL_RESULT.value, types)
+        self.assertIn(ChunkType.ASSISTANT.value, types)
+        self.assertTrue(any("hello from note" in c["content"] for c in record.chunks if c["type"] == "tool_result"))
+
+    def test_resume_rename_mode_and_status(self):
+        with FakeLLMServer([{"content": "first reply"}, {"content": STATUS_JSON}]) as first_server:
+            proc, out, err = self.run_cli(first_server, "first question\n/exit\n")
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+
+        store = self.session_store()
+        sessions = store.list_sessions()
+        self.assertEqual(len(sessions), 1)
+        session_id = sessions[0]["session_id"]
+
+        turns = [{"content": "second reply"}, {"content": STATUS_JSON}]
+        with FakeLLMServer(turns) as second_server:
+            proc, out, err = self.run_cli(
+                second_server,
+                "/rename 重命名会话\nsecond question\n/mode coding\n/mode\n/status\n/sessions\n/save\n/exit\n",
+                args=("--resume",),
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn(f"[会话] 已加载 {session_id}", out)
+            self.assertIn("重命名会话", out)
+            self.assertIn("当前模式: coding", out)
+            self.assertIn("模式: coding", out)
+            self.assertIn("second reply", out)
+
+            chat = second_server.requests[0]["body"]["messages"]
+            contents = "\n".join(str(m.get("content", "")) for m in chat)
+            self.assertIn("first question", contents)
+            self.assertIn("first reply", contents)
+            self.assertIn("second question", contents)
+
+        record = store.load(session_id)
+        self.assertEqual(record.title, "重命名会话")
+        self.assertEqual(record.mode, "coding")
+        system_text = "\n".join(c["content"] for c in record.chunks if c["type"] == "system")
+        self.assertIn("当前模式：Coding", system_text)
+
+        with FakeLLMServer([]) as third_server:
+            proc, out, err = self.run_cli(
+                third_server,
+                f"/delete-session {session_id}\n/sessions\n/exit\n",
+                args=("--resume",),
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn(f"[会话] 已删除 {session_id}", out)
+            self.assertIn("还没有保存的会话", out)
+        self.assertEqual(store.list_sessions(), [])
+
+    def test_retry_continue_and_new_session(self):
+        turns = [
+            {"content": "first answer"},
+            {"content": STATUS_JSON},
+            {"content": "retry answer"},
+            {"content": STATUS_JSON},
+            {"content": "continued answer"},
+            {"content": STATUS_JSON},
+        ]
+        with FakeLLMServer(turns) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "first question\n/retry\n/continue\n/new\n/sessions\n/exit\n",
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("first answer", out)
+            self.assertIn("retry answer", out)
+            self.assertIn("continued answer", out)
+            self.assertIn("[会话] 已开始新会话", out)
+
+            chats = [r for r in server.requests if "tools" in r["body"]]
+            self.assertEqual(len(chats), 3, msg=[r["path"] for r in server.requests])
+            first_msgs = chats[0]["body"]["messages"]
+            self.assertEqual(first_msgs[-1]["role"], "user")
+            self.assertEqual(first_msgs[-1]["content"], "first question")
+
+            retry_msgs = chats[1]["body"]["messages"]
+            self.assertEqual(retry_msgs[-1]["role"], "user")
+            self.assertEqual(retry_msgs[-1]["content"], "first question")
+            self.assertNotIn("first answer", str(retry_msgs))
+
+            continue_msgs = chats[2]["body"]["messages"]
+            self.assertIn("retry answer", str(continue_msgs))
+            self.assertIn("请继续你之前的回复", str(continue_msgs[-1].get("content", "")))
+
+        store = self.session_store()
+        sessions = store.list_sessions()
+        self.assertEqual(len(sessions), 1)
+        record = store.load(sessions[0]["session_id"])
+        contents = [chunk["content"] for chunk in record.chunks]
+        self.assertFalse(any("first answer" in text for text in contents))
+        self.assertTrue(any("retry answer" in text for text in contents))
+        self.assertTrue(any("continued answer" in text for text in contents))
+
+    def test_missing_key_env_fails_without_calling_gateway(self):
+        with FakeLLMServer([{"content": "should not be called"}]) as server:
+            proc, out, err = self.run_cli(
+                server, "hello\n/exit\n", key=None, key_env="PAW_E2E_ABSENT"
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("PAW_E2E_ABSENT", err)
+            self.assertIn("未设置或为空", err)
+            self.assertEqual(server.requests, [])
+
+    def test_eof_exits_cleanly_and_persists(self):
+        with FakeLLMServer([{"content": "eof reply"}, {"content": STATUS_JSON}]) as server:
+            proc, out, err = self.run_cli(server, "hello before eof\n")
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("eof reply", out)
+            self.assertIn("Session ended", out)
+            self.assertNotIn("Error: EOF", out)
+
+        sessions = self.session_store().list_sessions()
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0]["turn_count"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

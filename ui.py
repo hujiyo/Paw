@@ -535,6 +535,10 @@ class UI:
         # 流式输出不截断，让终端自然换行
         print(f"{self.COLORS['assistant_text']}{text}{Style.RESET_ALL}", end=end, flush=flush)
 
+    def print_reasoning(self, text: str, end: str = '', flush: bool = False):
+        """打印模型推理过程（仅展示，不写入会话历史）"""
+        print(f"{self.COLORS['dim']}{text}{Style.RESET_ALL}", end=end, flush=flush)
+
     # ==================== 对话历史重渲染 ====================
     
     def refresh_conversation_history(self, chunks: List, model: str = None, autostatus: dict = None):

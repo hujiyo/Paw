@@ -222,7 +222,11 @@ class UIPrompts:
     @staticmethod
     def get_command_help() -> str:
         """命令帮助"""
-        return "Commands: /clear /chunks /messages /edit /model /memory /memory edit /context /ctx"
+        return (
+            "Commands: /help /status /clear /new /sessions /load /delete-session /rename /save "
+            "/mode /model /chunks /messages /retry /continue /edit /memory /memory edit "
+            "/context /ctx /exit"
+        )
     
     @staticmethod
     def get_status_messages() -> Dict[str, str]:

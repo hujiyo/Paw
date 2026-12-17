@@ -170,6 +170,10 @@ class LLMClient:
 
         return self._to_response(result)
 
+    async def list_models(self, model: Optional[str] = None) -> List[str]:
+        """通过当前协议的适配器获取模型列表；失败时保留原始异常语义。"""
+        return await self._build_core().list_models(model or self.config.model or "")
+
     @classmethod
     def _to_response(cls, result: ChatResult) -> LLMResponse:
         tool_calls: Optional[List[Dict[str, Any]]] = None
