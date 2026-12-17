@@ -1,260 +1,217 @@
-"""
-统一的 LLM 客户端 - 封装所有 LLM API 调用逻辑
+"""统一的 LLM 调用门面。
 
-本文件提供：
-1. LLMConfig - LLM 配置数据类
-2. LLMResponse - 统一响应格式
-3. LLMClient - 统一的 LLM 客户端，支持流式/非流式请求
+对外保持 LLMConfig / LLMResponse / LLMClient 的调用方式：
+1. LLMConfig 保存接口地址、模型、密钥与默认生成参数；
+2. LLMResponse 是调用方看到的统一响应，工具调用固定为 OpenAI 格式；
+3. LLMClient 把调用翻译到 core.providers 的协议适配层，并转换成兼容响应。
+
+协议差异、流式解析、推理内容、usage 校准、错误分类与有限重试都在
+core.providers / core.llm 中实现。适配层抛出的 LLMError 在这里转换为
+finish_reason="error" 的 LLMResponse，其余异常继续向上抛出。
 """
 
 import json
-import aiohttp
 from dataclasses import dataclass, field
-from typing import List, Dict, Any, Optional, Callable
+from typing import Any, Callable, Dict, List, Optional
+
+from core.llm import LLMClient as _CoreLLMClient
+from core.providers.base import ChatResult, LLMError, Usage
+
+__all__ = ["LLMConfig", "LLMResponse", "LLMClient", "LLMError", "Usage"]
 
 
 @dataclass
 class LLMConfig:
-    """LLM 配置"""
+    """LLM 配置。
+
+    style 取 "auto" 时按 api_url 推断协议（openai / anthropic / azure）。
+    temperature、max_tokens、extra_body 是单次调用未指定时的默认值。
+    """
+
     api_url: str
     model: str
     api_key: Optional[str] = None
-    timeout: int = 60
+    timeout: float = 60
+    style: str = "auto"
+    temperature: float = 0.7
+    max_tokens: int = 8192
+    extra_body: Optional[Dict[str, Any]] = None
 
 
 @dataclass
 class LLMResponse:
-    """统一响应格式"""
+    """统一响应格式。"""
+
     content: Optional[str] = None
-    tool_calls: Optional[List[Dict]] = None
+    tool_calls: Optional[List[Dict[str, Any]]] = None
     finish_reason: str = "stop"
-    raw: Optional[Dict] = field(default=None, repr=False)
-    
+    raw: Optional[Dict[str, Any]] = field(default=None, repr=False)
+    reasoning: Optional[str] = None
+    usage: Optional[Usage] = None
+
     @property
     def is_error(self) -> bool:
-        """是否为错误响应"""
+        """是否为错误响应。"""
         return self.finish_reason == "error"
-    
+
     @property
     def has_tool_calls(self) -> bool:
-        """是否包含工具调用"""
+        """是否包含工具调用。"""
         return bool(self.tool_calls)
 
 
 class LLMClient:
-    """
-    统一的 LLM 客户端
-    
-    支持：
-    - 流式/非流式请求
-    - Function Calling
-    - 自定义参数
-    - 统一错误处理
-    
+    """统一的 LLM 客户端，兼容原有 LLMConfig 构造与 chat 关键字参数。
+
     使用示例：
         client = LLMClient(LLMConfig(api_url, model, api_key))
-        
+
         # 非流式请求
         response = await client.chat(messages)
-        
+
         # 流式请求（带回调）
         response = await client.chat(
-            messages, 
+            messages,
             stream=True,
-            on_content=lambda c: print(c, end='')
+            on_content=lambda c: print(c, end=""),
+            on_reasoning=lambda r: print(r, end="")
         )
-        
+
         # 带工具调用
         response = await client.chat(
             messages,
             tools=TOOLS_SCHEMA,
             tool_choice="auto"
         )
+
+    配置在每次 chat 时读取，修改 client.config 后无需重建客户端。
     """
-    
+
     def __init__(self, config: LLMConfig):
         self.config = config
-    
-    def _build_headers(self) -> Dict[str, str]:
-        """构建请求头"""
-        headers = {"Content-Type": "application/json"}
-        if self.config.api_key:
-            headers["Authorization"] = f"Bearer {self.config.api_key}"
-        return headers
-    
+
+    def _build_core(self) -> _CoreLLMClient:
+        config = self.config
+        return _CoreLLMClient(
+            api_url=config.api_url,
+            api_key=config.api_key or "",
+            model=config.model,
+            style=config.style,
+            temperature=config.temperature,
+            max_tokens=config.max_tokens,
+            extra_body=dict(config.extra_body or {}),
+            timeout=config.timeout if config.timeout is not None else 60,
+        )
+
     async def chat(
         self,
-        messages: List[Dict],
+        messages: List[Dict[str, Any]],
         *,
         model: Optional[str] = None,
-        tools: Optional[List[Dict]] = None,
-        tool_choice: str = "auto",
-        temperature: float = 0.7,
-        max_tokens: int = 4000,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Any = "auto",
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
         stream: bool = False,
-        timeout: Optional[int] = None,
-        extra_params: Optional[Dict] = None,
-        on_content: Optional[Callable[[str], None]] = None
+        timeout: Optional[float] = None,
+        extra_params: Optional[Dict[str, Any]] = None,
+        on_content: Optional[Callable[[str], None]] = None,
+        on_reasoning: Optional[Callable[[str], None]] = None,
+        extra_body: Optional[Dict[str, Any]] = None,
     ) -> LLMResponse:
-        """
-        统一的聊天接口
-        
+        """发送一次聊天请求。
+
         Args:
-            messages: 消息列表
-            model: 模型名称（可选，覆盖 config 中的默认值）
-            tools: 工具定义（可选）
-            tool_choice: 工具选择策略（"auto", "none", "required"）
-            temperature: 温度（0-2）
-            max_tokens: 最大 token 数
-            stream: 是否流式输出
-            timeout: 超时时间（秒），None 则使用 config 中的默认值
-            extra_params: 额外参数（如 {"thinking": "disabled"}）
-            on_content: 流式内容回调函数，每收到内容片段时调用
-            
+            messages: OpenAI 格式的消息列表。
+            model: 模型名，省略时使用配置中的模型。
+            tools: 工具定义（OpenAI 格式）。
+            tool_choice: 工具选择策略，如 "auto" / "none" / "required"。
+            temperature: 采样温度，省略时使用配置值。
+            max_tokens: 最大输出 token，省略时使用配置值。
+            stream: 是否流式请求，默认 False（与既有调用方一致）。
+            timeout: 总超时秒数，省略时使用配置值。
+            extra_params: 兼容参数，合并进请求 extra_body，优先级最高。
+            on_content: 流式文本片段回调。
+            on_reasoning: 流式推理内容片段回调。
+            extra_body: 单次请求的额外顶层字段，覆盖配置里的同名字段。
+
         Returns:
-            LLMResponse: 统一的响应对象
+            LLMResponse: 统一响应；适配层的 LLMError 会转为错误响应。
         """
-        payload = {
-            "model": model or self.config.model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "stream": stream
-        }
-        
-        if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = tool_choice
-        
+        request_extra: Dict[str, Any] = {}
+        if extra_body:
+            request_extra.update(extra_body)
         if extra_params:
-            payload.update(extra_params)
-        
-        actual_timeout = timeout or self.config.timeout
-        aio_timeout = aiohttp.ClientTimeout(total=actual_timeout)
-        
+            request_extra.update(extra_params)
+
+        effective_timeout = self.config.timeout if timeout is None else timeout
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.post(
-                    self.config.api_url,
-                    json=payload,
-                    headers=self._build_headers(),
-                    timeout=aio_timeout
-                ) as response:
-                    if response.status != 200:
-                        error_text = await response.text()
-                        return LLMResponse(
-                            content=f"API错误 [{response.status}]: {error_text}",
-                            finish_reason="error"
-                        )
-                    
-                    if stream:
-                        return await self._handle_stream(response, on_content)
-                    else:
-                        return await self._handle_response(response)
-                        
-        except aiohttp.ClientError as e:
-            return LLMResponse(
-                content=f"网络请求失败: {str(e)}",
-                finish_reason="error"
+            result = await self._build_core().chat(
+                messages,
+                model=model,
+                tools=tools,
+                tool_choice=tool_choice,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                stream=stream,
+                timeout=effective_timeout,
+                extra_body=request_extra,
+                on_delta=on_content,
+                on_reasoning=on_reasoning,
             )
-        except Exception as e:
-            return LLMResponse(
-                content=f"连接错误: {str(e)}",
-                finish_reason="error"
-            )
-    
-    async def _handle_response(self, response: aiohttp.ClientResponse) -> LLMResponse:
-        """处理非流式响应"""
-        data = await response.json()
-        
-        if not data:
-            return LLMResponse(content="API返回空响应", finish_reason="error")
-        
-        choices = data.get("choices", [])
-        if not choices:
-            return LLMResponse(content="API响应缺少choices", finish_reason="error")
-        
-        choice = choices[0]
-        message = choice.get("message", {})
-        
+        except LLMError as exc:
+            if exc.status:
+                message = f"API错误 [{exc.status}]: {exc.message}"
+            elif exc.kind == "network":
+                message = f"网络请求失败: {exc.message}"
+            else:
+                message = f"API错误: {exc.message}"
+            return LLMResponse(content=message, finish_reason="error")
+
+        return self._to_response(result)
+
+    @classmethod
+    def _to_response(cls, result: ChatResult) -> LLMResponse:
+        tool_calls: Optional[List[Dict[str, Any]]] = None
+        if result.tool_calls:
+            tool_calls = [
+                cls._normalize_tool_call(index, tool_call)
+                for index, tool_call in enumerate(result.tool_calls)
+            ]
         return LLMResponse(
-            content=message.get("content"),
-            tool_calls=message.get("tool_calls"),
-            finish_reason=choice.get("finish_reason", "stop"),
-            raw=data
-        )
-    
-    async def _handle_stream(
-        self, 
-        response: aiohttp.ClientResponse,
-        on_content: Optional[Callable[[str], None]]
-    ) -> LLMResponse:
-        """处理流式响应 - 与原版 paw.py 保持一致"""
-        content_chunks: List[str] = []
-        tool_calls_dict: Dict[int, Dict] = {}
-        finish_reason = "stop"
-        has_content = False
-        
-        async for line in response.content:
-            line = line.decode('utf-8').strip()
-            if not line or not line.startswith('data: '):
-                continue
-            
-            if line == 'data: [DONE]':
-                break
-            
-            try:
-                json_str = line[6:]  # 移除 'data: ' 前缀
-                chunk = json.loads(json_str)
-                
-                if 'choices' not in chunk or len(chunk['choices']) == 0:
-                    continue
-                
-                delta = chunk['choices'][0].get('delta', {})
-                finish_reason = chunk['choices'][0].get('finish_reason', finish_reason)
-                
-                # 处理内容（流式打印）
-                if 'content' in delta and delta['content']:
-                    content_text = delta['content']
-                    # 首次输出时去除前导换行
-                    if not has_content:
-                        content_text = content_text.lstrip('\n')
-                        if not content_text:
-                            continue
-                        has_content = True
-                    content_chunks.append(content_text)
-                    
-                    if on_content:
-                        on_content(content_text)
-                
-                # 处理 tool_calls（累积）
-                if 'tool_calls' in delta:
-                    for tc_delta in delta['tool_calls']:
-                        idx = tc_delta.get('index', 0)
-                        if idx not in tool_calls_dict:
-                            tool_calls_dict[idx] = {
-                                'id': '',
-                                'type': 'function',
-                                'function': {'name': '', 'arguments': ''}
-                            }
-                        
-                        if 'id' in tc_delta:
-                            tool_calls_dict[idx]['id'] = tc_delta['id']
-                        if 'function' in tc_delta:
-                            if 'name' in tc_delta['function']:
-                                tool_calls_dict[idx]['function']['name'] += tc_delta['function']['name']
-                            if 'arguments' in tc_delta['function']:
-                                tool_calls_dict[idx]['function']['arguments'] += tc_delta['function']['arguments']
-            
-            except json.JSONDecodeError:
-                continue
-        
-        # 组装最终结果
-        full_content = ''.join(content_chunks) if content_chunks else None
-        tool_calls = list(tool_calls_dict.values()) if tool_calls_dict else None
-        
-        return LLMResponse(
-            content=full_content,
+            content=result.content,
             tool_calls=tool_calls,
-            finish_reason=finish_reason
+            finish_reason=result.finish_reason or "stop",
+            raw=result.raw,
+            reasoning=result.reasoning,
+            usage=result.usage,
         )
+
+    @staticmethod
+    def _normalize_tool_call(index: int, tool_call: Any) -> Dict[str, Any]:
+        """把适配层的工具调用归一成 OpenAI 的 id/function.name/arguments。"""
+        raw = tool_call if isinstance(tool_call, dict) else {}
+        function = raw.get("function")
+        if not isinstance(function, dict):
+            function = {}
+
+        name = function.get("name")
+        if not name:
+            name = raw.get("name") or ""
+
+        arguments = function.get("arguments")
+        if arguments is None:
+            arguments = raw.get("arguments")
+        if arguments is None:
+            arguments = raw.get("input")
+        if arguments is None:
+            arguments = "{}"
+        if not isinstance(arguments, str):
+            arguments = json.dumps(arguments, ensure_ascii=False)
+
+        call_id = raw.get("id") or f"call_{index}"
+        return {
+            "id": str(call_id),
+            "type": "function",
+            "function": {"name": str(name), "arguments": arguments},
+        }
