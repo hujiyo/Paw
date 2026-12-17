@@ -40,7 +40,7 @@ from branch_executor import AutoContextManager
 from call import LLMClient, LLMConfig
 from compaction import CompactionError, summarize_conversation
 from config_utils import resolve_api_key
-from mode_prompts import get_mode_prompt, list_modes_with_meta, normalize_mode
+from mode_prompts import DEFAULT_MODE, build_mode_registry
 from session_store import EmptySessionError, SessionStore, has_valid_user_message
 from tool_runtime import run_tool
 
@@ -103,6 +103,7 @@ class Paw:
         self.paw = identity.get('name', 'Paw')
         self.hujiyo = identity.get('username', 'hujiyo')
         self.honey = identity.get('honey', '老公')
+        self.mode_registry = build_mode_registry(config.get('modes'))
 
         # 核心组件（传递配置和工作目录）
         self.tools = BaseTools(sandbox_dir=workspace_dir, config=config)
@@ -157,7 +158,7 @@ class Paw:
         import uuid
         self.session_id = str(uuid.uuid4())[:8]
         self.current_session_id: Optional[str] = None
-        self.current_mode: str = 'default'
+        self.current_mode: str = DEFAULT_MODE
         self.session_store = SessionStore()
         self._startup_resume = None
         self._turn_active = False
@@ -230,6 +231,12 @@ class Paw:
         """结束当前会话状态并准备一个延迟落库的新会话。"""
         if save_current:
             self._persist_session()
+        if not self.mode_registry.is_valid_mode(self.current_mode):
+            removed_mode = self.current_mode
+            self.current_mode = DEFAULT_MODE
+            self.ui.print_dim(
+                f"[模式] {removed_mode} 已不在当前配置中，新会话使用 default"
+            )
         if getattr(self, "tools", None) is not None:
             self.tools.reset_session_state()
         self.tools._todo_plan = []
@@ -309,11 +316,16 @@ class Paw:
         except (TypeError, ValueError) as e:
             self.ui.print_error(f"[会话] 无法恢复 {session_id}: {e}")
             return False
-        try:
-            mode = normalize_mode(record.mode or "default")
-        except (TypeError, ValueError) as e:
-            self.ui.print_error(f"[会话] 模式记录无效，使用 default: {e}")
-            mode = "default"
+        raw_mode = (
+            record.mode
+            if isinstance(record.mode, str) and record.mode.strip()
+            else DEFAULT_MODE
+        )
+        mode_missing = not self.mode_registry.is_valid_mode(raw_mode)
+        if mode_missing:
+            mode = raw_mode.strip().lower()
+        else:
+            mode = self.mode_registry.normalize_name(raw_mode)
 
         self._persist_session()
         self.tools.reset_session_state()
@@ -333,7 +345,19 @@ class Paw:
             for chunk in self.chunk_manager.chunks
             if chunk.chunk_type == ChunkType.SYSTEM
         ]
-        if restored_system:
+        if mode_missing and restored_system:
+            self.system_prompt = restored_system[-1]
+            self.ui.print_dim(
+                f"[会话] 模式 {mode} 已不在当前配置中，"
+                "沿用会话保存的系统提示词；可用 /mode 切换"
+            )
+        elif mode_missing:
+            self.current_mode = DEFAULT_MODE
+            self.system_prompt = self._create_system_prompt()
+            self.ui.print_dim(
+                f"[会话] 模式 {mode} 已不在当前配置中且缺少系统提示词快照，使用 default"
+            )
+        elif restored_system:
             # 恢复会话沿用快照里的系统提示词，保持模型可见前缀与保存前一致；
             # 只有缺少系统提示词的旧快照才在这里生成。
             self.system_prompt = restored_system[-1]
@@ -352,14 +376,14 @@ class Paw:
 
     def _change_mode(self, value: str) -> bool:
         try:
-            mode = normalize_mode(value)
+            mode_definition = self.mode_registry.get(value)
         except (TypeError, ValueError) as e:
             self.ui.print_error(f"[模式] {e}")
             return False
-        self.current_mode = mode
+        self.current_mode = mode_definition.name
         self.system_prompt = self._create_system_prompt()
         self._persist_session()
-        self.ui.print_dim(f"[模式] 已切换为 {mode}")
+        self.ui.print_dim(f"[模式] 已切换为 {mode_definition.name}")
         return True
 
     def _show_status(self) -> None:
@@ -431,7 +455,7 @@ class Paw:
         raise KeyboardInterrupt
 
     def _create_system_prompt(self) -> str:
-        """创建系统提示词 - 第一人称视角"""
+        """按固定运行层、当前角色层和 Skill 清单组合系统提示词。"""
         # 获取终端状态
         terminal_status = self.tools.get_terminal_status()
         
@@ -448,22 +472,19 @@ class Paw:
                 "没有运行中的终端会话"
             )
         
-        # 使用提示词配置文件（传入工作目录名称和身份信息）
-        main_prompt = SystemPrompts.get_main_system_prompt(
-            self.paw, self.workspace_name,
-            hujiyo=self.hujiyo, honey=self.honey
+        runtime_prompt = SystemPrompts.get_runtime_prompt(
+            self.workspace_name, terminal_info
         )
-        
-        # 替换终端状态占位符
-        main_prompt = main_prompt.replace("{terminal_status}", terminal_info)
-        
-        # 组合基础系统提示词
-        prompt = main_prompt
-
-        # 注入当前对话模式的附加提示词
-        mode_prompt = get_mode_prompt(self.current_mode)
-        if mode_prompt:
-            prompt = prompt + "\n\n" + mode_prompt
+        mode_definition = self.mode_registry.get(self.current_mode)
+        if mode_definition.replace_persona:
+            role_prompt = mode_definition.prompt
+        else:
+            role_prompt = SystemPrompts.get_default_persona_prompt(
+                self.paw, hujiyo=self.hujiyo, honey=self.honey
+            )
+            if mode_definition.prompt:
+                role_prompt = role_prompt + "\n\n" + mode_definition.prompt
+        prompt = runtime_prompt + "\n\n" + role_prompt
 
         # 注入可用 Skill 清单（正文在模型调用 load_skill 时再读取）
         skills_prompt = self.tools.get_skills_prompt()
@@ -1503,10 +1524,8 @@ class Paw:
                     parts = user_input.split(maxsplit=1)
                     if len(parts) == 1:
                         self.ui.print_dim(f"[模式] 当前模式: {self.current_mode}")
-                        for item in list_modes_with_meta():
-                            self.ui.print_dim(
-                                f"  {item['name']}: {item['label']} — {item['desc']}"
-                            )
+                        for item in self.mode_registry.list_modes_with_meta():
+                            self.ui.print_dim(f"  {item['name']} — {item['desc']}")
                     else:
                         self._change_mode(parts[1].strip())
                     continue

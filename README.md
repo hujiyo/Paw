@@ -49,6 +49,27 @@ tool_execution:
 
 `temperature`、`max_tokens`、`extra_body` 都是请求默认值，`extra_body` 是原样并入请求体的厂商私有字段。服务端报告 usage 时，token 估算会按真实用量校准。
 
+### 对话模式
+
+`modes` 用于在配置中定义额外的对话模式：
+
+```yaml
+modes:
+  coding:
+    prompt: |
+      你是一名专业软件工程师……
+    replace_persona: true
+```
+
+- 不配置 `modes` 或留空时只有内置的 `default`，使用默认 Paw 角色。`default` 始终存在，不能在 `modes` 中重定义。
+- 每个自定义模式必须有非空的 `prompt`；`replace_persona` 可选，默认为 `false`。
+- `replace_persona: false` 表示追加模式：系统提示词由固定运行层、默认 Paw 角色、该模式的 `prompt` 和 Skill 清单组成。
+- `replace_persona: true` 表示替换模式：系统提示词由固定运行层、该模式的 `prompt` 和 Skill 清单组成，不再包含默认 Paw 角色。
+- 固定运行层包含工作目录、终端状态、工具调用约定以及文件/终端工具的使用方式，由程序自动提供。模式只决定角色层，不改变可用工具。
+- 配置在启动时读取，模式名忽略大小写和首尾空白。空提示词、未知字段、非布尔 `replace_persona` 等配置错误会直接报错并停止启动。
+
+`config.example.yaml` 包含 `coding`、`chatting`、`learning` 三个示例模式；没有写进自己的配置时不会存在。`replace_persona` 只替换默认角色层，运行信息与 Skill 清单始终保留。
+
 ## 启动
 
 在仓库根目录执行：
@@ -86,7 +107,7 @@ tool_execution:
 | `/delete-session <ID或唯一前缀>` | 删除会话；删除当前会话后回到新会话 |
 | `/rename <新标题>` | 重命名当前会话 |
 | `/save` | 立即保存当前会话 |
-| `/mode [模式]` | 查看或切换对话模式：`default`、`coding`、`chatting`、`learning` |
+| `/mode [模式]` | 查看或切换已配置的对话模式；列表会标明每个模式是附加还是替换默认角色 |
 | `/retry [轮次]` | 重试指定轮次（从 0 开始），默认重试最后一轮 |
 | `/continue` | 让模型继续上一轮的回复，不重复已完成内容 |
 | `/chunks` | 查看当前语块和上下文视图（调试） |
@@ -117,7 +138,7 @@ tool_execution:
 
 会话记录包含标题、工作目录、模型、模式、消息数量、轮次数和完整语块快照。启动时使用 `--resume` 或在会话中用 `/load` 可恢复上下文、模型、模式和 Todo 计划。终端会话本身不会被恢复，载入旧会话或开始新会话时会关闭运行中的命令。
 
-恢复会话时沿用快照中保存的系统提示词和语块内容，不在载入时重建提示词；终端状态和技能清单保持保存时的快照，只有开始新会话或切换模式时才会重新生成（旧会话快照中已有的时间文本也原样保留）。
+恢复会话时沿用快照中保存的模式名、系统提示词和语块内容，不按当前配置重建提示词；终端状态和技能清单保持保存时的快照，只有开始新会话或切换模式时才会重新生成（旧会话快照中已有的时间文本也原样保留）。如果会话记录的模式已从当前配置中删除，会明确提示并继续沿用会话保存的系统提示词，可用 `/mode <模式名>` 切换；没有系统提示词快照时才改用 `default`。在旧会话中重新执行 `/mode <同名模式>` 会按当前配置重新生成系统提示词；`/new` 或 `/clear` 遇到已删除的模式时会提示并改用 `default`。
 
 当前时间不属于系统提示词。每个新用户回合会在用户消息前追加一条 `time_context` 语块，工具循环中距上一次时间读数超过 10 分钟时会在末尾再次追加；它记录带时区偏移的采样时间和距上一条模型可见消息（或上一条时间读数）的经过时间，发送时以 `<system-reminder>` 包装为 user 角色消息。时间读数随会话持久化，只追加不改写已有前缀，也不计入用户轮次。
 
@@ -167,8 +188,8 @@ tool_registry.py       工具注册表
 terminal.py            终端会话管理、增量输出与中断
 chunk_system.py        语块、上下文导出与快照恢复
 compaction.py          一次性上下文摘要请求与摘要消息包装
-mode_prompts.py        default / coding / chatting / learning 提示词
-prompts.py             身份、系统提示词与命令帮助
+mode_prompts.py        配置化对话模式注册表与校验
+prompts.py             固定运行层、默认 Paw 角色层与命令帮助
 web_tools.py           Web 搜索与网页阅读
 branch_executor.py     上下文自动/手动编辑
 context_branch.py      上下文编辑分支

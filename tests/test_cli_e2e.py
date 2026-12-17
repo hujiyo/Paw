@@ -24,8 +24,16 @@ def plain(text: str) -> str:
     return ANSI_RE.sub("", text).replace("\r", "")
 
 
-def make_config(server: FakeLLMServer, *, key_env="PAW_E2E_KEY") -> dict:
-    return {
+def system_text(request) -> str:
+    return "\n".join(
+        str(message.get("content") or "")
+        for message in request["body"]["messages"]
+        if message.get("role") == "system"
+    )
+
+
+def make_config(server: FakeLLMServer, *, key_env="PAW_E2E_KEY", modes=None) -> dict:
+    config = {
         "identity": {"name": "Paw", "username": "e2e", "honey": "tester"},
         "api": {
             "key": "",
@@ -43,6 +51,9 @@ def make_config(server: FakeLLMServer, *, key_env="PAW_E2E_KEY") -> dict:
         "web": {"search_engine": "duckduckgo", "max_results": 5, "page_size": 4096, "use_jina_reader": False},
         "system": {"chunk_size": 64000},
     }
+    if modes is not None:
+        config["modes"] = modes
+    return config
 
 
 class CliHarnessE2ETests(unittest.TestCase):
@@ -58,9 +69,14 @@ class CliHarnessE2ETests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_cli(self, server, stdin, *, args=(), key="test-key-123", key_env="PAW_E2E_KEY"):
+    def run_cli(self, server, stdin, *, args=(), key="test-key-123",
+                key_env="PAW_E2E_KEY", modes=None):
         self.config_path.write_text(
-            yaml.safe_dump(make_config(server, key_env=key_env), allow_unicode=True, sort_keys=False),
+            yaml.safe_dump(
+                make_config(server, key_env=key_env, modes=modes),
+                allow_unicode=True,
+                sort_keys=False,
+            ),
             encoding="utf-8",
         )
         env = os.environ.copy()
@@ -275,8 +291,16 @@ class CliHarnessE2ETests(unittest.TestCase):
         self.assertIn("hello from note", str(tool_messages[0].get("content", "")))
 
     def test_resume_rename_mode_and_status(self):
+        modes = {
+            "coding": {
+                "prompt": "CUSTOM_CODING_ROLE：你是专业编程工程师。",
+                "replace_persona": True,
+            }
+        }
         with FakeLLMServer([{"content": "first reply"}]) as first_server:
-            proc, out, err = self.run_cli(first_server, "first question\n/exit\n")
+            proc, out, err = self.run_cli(
+                first_server, "first question\n/exit\n", modes=modes
+            )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
 
         store = self.session_store()
@@ -290,6 +314,7 @@ class CliHarnessE2ETests(unittest.TestCase):
                 second_server,
                 "/rename 重命名会话\nsecond question\n/mode coding\n/mode\n/status\n/sessions\n/save\n/exit\n",
                 args=("--resume",),
+                modes=modes,
             )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
             self.assertIn(f"[会话] 已加载 {session_id}", out)
@@ -308,18 +333,168 @@ class CliHarnessE2ETests(unittest.TestCase):
         self.assertEqual(record.title, "重命名会话")
         self.assertEqual(record.mode, "coding")
         system_text = "\n".join(c["content"] for c in record.chunks if c["type"] == "system")
-        self.assertIn("当前模式：Coding", system_text)
+        self.assertIn("CUSTOM_CODING_ROLE：你是专业编程工程师。", system_text)
+        self.assertIn("RUNTIME AND TOOL CONTRACT", system_text)
+        self.assertNotIn("我是Paw", system_text)
 
         with FakeLLMServer([]) as third_server:
             proc, out, err = self.run_cli(
                 third_server,
                 f"/delete-session {session_id}\n/sessions\n/exit\n",
                 args=("--resume",),
+                modes=modes,
             )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
             self.assertIn(f"[会话] 已删除 {session_id}", out)
             self.assertIn("还没有保存的会话", out)
         self.assertEqual(store.list_sessions(), [])
+
+    def test_config_modes_replace_or_extend_default_persona(self):
+        modes = {
+            "coding": {
+                "prompt": "CUSTOM_CODING_ROLE：你是专业编程工程师。",
+                "replace_persona": True,
+            },
+            "notes": {"prompt": "CUSTOM_NOTES_ROLE：回复保持简短。"},
+        }
+        turns = [
+            {"content": "notes reply"},
+            {"content": "coding reply"},
+            {"content": "default reply"},
+        ]
+        with FakeLLMServer(turns) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "/mode\n/mode notes\nfirst question\n"
+                "/mode coding\nsecond question\n"
+                "/mode default\nthird question\n"
+                "/mode missing\n/exit\n",
+                modes=modes,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("当前模式: default", out)
+            self.assertIn("coding — 替换默认角色", out)
+            self.assertIn("notes — 附加到默认角色", out)
+            self.assertNotIn("chatting", out)
+            self.assertIn("未知对话模式 'missing'", out)
+            self.assertEqual(len(server.requests), 3)
+
+            notes_prompt = system_text(server.requests[0])
+            self.assertIn("RUNTIME AND TOOL CONTRACT", notes_prompt)
+            self.assertIn("我是Paw", notes_prompt)
+            self.assertIn("CUSTOM_NOTES_ROLE：回复保持简短。", notes_prompt)
+            self.assertNotIn("CUSTOM_CODING_ROLE", notes_prompt)
+
+            coding_prompt = system_text(server.requests[1])
+            self.assertIn("RUNTIME AND TOOL CONTRACT", coding_prompt)
+            self.assertIn("CUSTOM_CODING_ROLE：你是专业编程工程师。", coding_prompt)
+            for paw_marker in ("我是Paw", "猫娘", "ENTP", "AGI", "老公"):
+                self.assertNotIn(paw_marker, coding_prompt)
+            self.assertNotIn("CUSTOM_NOTES_ROLE", coding_prompt)
+
+            default_prompt = system_text(server.requests[2])
+            self.assertIn("RUNTIME AND TOOL CONTRACT", default_prompt)
+            self.assertIn("我是Paw", default_prompt)
+            self.assertNotIn("CUSTOM_CODING_ROLE", default_prompt)
+            self.assertNotIn("CUSTOM_NOTES_ROLE", default_prompt)
+
+    def test_resume_removed_mode_keeps_snapshot_then_new_session_uses_default(self):
+        modes = {
+            "coding": {
+                "prompt": "RESUME_CODING_ROLE：这是会话保存的工程师角色。",
+                "replace_persona": True,
+            }
+        }
+        with FakeLLMServer([{"content": "first answer"}]) as first_server:
+            proc, out, err = self.run_cli(
+                first_server,
+                "/mode coding\nfirst question\n/exit\n",
+                modes=modes,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+
+        store = self.session_store()
+        session_id = store.list_sessions()[0]["session_id"]
+        record = store.load(session_id)
+        saved_system = "\n".join(
+            chunk["content"] for chunk in record.chunks if chunk["type"] == "system"
+        )
+        self.assertIn("RESUME_CODING_ROLE", saved_system)
+
+        with FakeLLMServer(
+            [{"content": "resumed answer"}, {"content": "new session answer"}]
+        ) as second_server:
+            proc, out, err = self.run_cli(
+                second_server,
+                "/status\n/mode\nresumed question\n/new\nnew question\n/exit\n",
+                args=("--resume",),
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn(
+                "模式 coding 已不在当前配置中，沿用会话保存的系统提示词", out
+            )
+            self.assertIn("模式: coding", out)
+            self.assertIn("default — 默认 Paw 角色", out)
+            self.assertNotIn("coding — 替换默认角色", out)
+            self.assertIn("新会话使用 default", out)
+            self.assertEqual(len(second_server.requests), 2)
+
+            self.assertEqual(system_text(second_server.requests[0]), saved_system)
+            new_session_prompt = system_text(second_server.requests[1])
+            self.assertIn("RUNTIME AND TOOL CONTRACT", new_session_prompt)
+            self.assertIn("我是Paw", new_session_prompt)
+            self.assertNotIn("RESUME_CODING_ROLE", new_session_prompt)
+
+    def test_resume_ignores_new_prompt_until_mode_reselected(self):
+        modes_v1 = {
+            "coding": {
+                "prompt": "MODE_PROMPT_V1：旧版工程师角色。",
+                "replace_persona": True,
+            }
+        }
+        modes_v2 = {
+            "coding": {
+                "prompt": "MODE_PROMPT_V2：新版工程师角色。",
+                "replace_persona": True,
+            }
+        }
+        with FakeLLMServer([{"content": "first answer"}]) as first_server:
+            proc, out, err = self.run_cli(
+                first_server,
+                "/mode coding\nfirst question\n/exit\n",
+                modes=modes_v1,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+
+        with FakeLLMServer(
+            [{"content": "resumed answer"}, {"content": "after reselect"}]
+        ) as second_server:
+            proc, out, err = self.run_cli(
+                second_server,
+                "resumed question\n/mode coding\nafter reselect\n/exit\n",
+                args=("--resume",),
+                modes=modes_v2,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertEqual(len(second_server.requests), 2)
+            resumed_prompt = system_text(second_server.requests[0])
+            self.assertIn("MODE_PROMPT_V1", resumed_prompt)
+            self.assertNotIn("MODE_PROMPT_V2", resumed_prompt)
+            reselected_prompt = system_text(second_server.requests[1])
+            self.assertIn("MODE_PROMPT_V2", reselected_prompt)
+            self.assertNotIn("MODE_PROMPT_V1", reselected_prompt)
+            self.assertNotIn("我是Paw", reselected_prompt)
+
+    def test_invalid_mode_config_fails_before_calling_gateway(self):
+        with FakeLLMServer([]) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "/exit\n",
+                modes={"coding": {"prompt": ""}},
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("modes.coding.prompt 不能为空", err)
+            self.assertEqual(server.requests, [])
 
     def test_compact_replaces_model_context_and_persists_summary(self):
         turns = [
