@@ -48,6 +48,27 @@ class TimeContextTests(unittest.TestCase):
         self.assertIs(manager.chunks[2], first)
         self.assertEqual(manager.chunks[1].content, "问题")
 
+    def test_long_pause_adds_one_reading_not_missed_intervals(self):
+        paw, manager = self._paw()
+        first = paw._maybe_add_time_context(force=True)
+        first.timestamp = datetime.now() - timedelta(hours=3, minutes=27)
+
+        refreshed = paw._maybe_add_time_context()
+        self.assertIsNotNone(refreshed)
+        self.assertEqual(
+            sum(c.chunk_type == ChunkType.TIME_CONTEXT for c in manager.chunks), 2
+        )
+        self.assertIn("3小时", refreshed.content)
+
+        # 暂停后连续多步都只看到刚追加的那一条，不会补发错过的窗口
+        for _ in range(20):
+            self.assertIsNone(paw._maybe_add_time_context())
+        self.assertEqual(
+            sum(c.chunk_type == ChunkType.TIME_CONTEXT for c in manager.chunks), 2
+        )
+        self.assertIs(manager.chunks[2], first)
+        self.assertIs(manager.chunks[3], refreshed)
+
 
 if __name__ == "__main__":
     unittest.main()
