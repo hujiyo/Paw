@@ -26,7 +26,6 @@ def build_full_manager() -> ChunkManager:
     """构造包含全部 ChunkType 且每个语块字段都不同的管理器。"""
     manager = ChunkManager(max_tokens=4096, tools_schema=copy.deepcopy(TOOLS_SCHEMA))
     manager.add_system_prompt("你是测试助手。\n系统提示词需要完整保留。")
-    manager.add_memory("记忆内容：用户喜欢蓝色。")
     manager.add_user_input("第一问\n带换行和 emoji 🙂")
     manager.add_thought("内部思考：先调用工具")
     manager.add_tool_call("tool_call: demo(path='a.txt')")

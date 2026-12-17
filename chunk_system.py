@@ -15,7 +15,6 @@ from colorama import Fore, Style
 class ChunkType(Enum):
     """语块类型枚举"""
     SYSTEM = "system"          # 系统提示词
-    MEMORY = "memory"          # 注入的记忆
     USER = "user"              # 用户输入
     ASSISTANT = "assistant"    # AI生成
     THOUGHT = "thought"        # AI内部思考
@@ -46,7 +45,6 @@ class Chunk:
         """带颜色的字符串表示"""
         color_map = {
             ChunkType.SYSTEM: Fore.RED,       # 系统注入 - 红色
-            ChunkType.MEMORY: Fore.RED,       # 记忆注入 - 红色
             ChunkType.USER: Fore.WHITE,       # 用户输入 - 白色
             ChunkType.ASSISTANT: Fore.GREEN,  # AI生成 - 绿色
             ChunkType.THOUGHT: Fore.CYAN,     # 内部思考 - 青色
@@ -189,35 +187,6 @@ class ChunkManager:
                 self.current_tokens += chunk.tokens - old_tokens
                 return chunk
         return self.add_system_prompt(prompt)
-    
-    def add_memory(self, memory: str) -> Chunk:
-        """添加记忆（注入）"""
-        return self.add_chunk(memory, ChunkType.MEMORY)
-    
-    def update_or_add_memory(self, memory: str) -> Chunk:
-        """更新或添加记忆 chunk
-        
-        如果已存在 MEMORY chunk，则替换其内容；否则新建。
-        确保上下文中只有一个记忆 chunk。
-        """
-        for chunk in self.chunks:
-            if chunk.chunk_type == ChunkType.MEMORY:
-                old_tokens = chunk.tokens
-                chunk.content = memory
-                chunk.tokens = 0
-                chunk.estimate_tokens()
-                self.current_tokens += chunk.tokens - old_tokens
-                return chunk
-        return self.add_memory(memory)
-    
-    def remove_memory(self):
-        """移除记忆 chunk"""
-        for i, chunk in enumerate(self.chunks):
-            if chunk.chunk_type == ChunkType.MEMORY:
-                self.current_tokens -= chunk.tokens
-                self.chunks.pop(i)
-                return True
-        return False
     
     def add_user_input(self, input_text: str) -> Chunk:
         """添加用户输入"""
@@ -390,8 +359,8 @@ class ChunkManager:
             if chunk.chunk_type in [ChunkType.THOUGHT, ChunkType.TOOL_CALL]:
                 continue
             
-            # 系统提示词和记忆 - 合并为一个system消息
-            if chunk.chunk_type in [ChunkType.SYSTEM, ChunkType.MEMORY]:
+            # 系统提示词 - 合并为一个system消息
+            if chunk.chunk_type == ChunkType.SYSTEM:
                 current_system_content.append(chunk.content)
                 continue
             
@@ -609,7 +578,7 @@ class ChunkManager:
         # 将连续的语块合并成一个输出流
         output = ""
         for chunk in response_chunks:
-            if chunk.chunk_type in [ChunkType.SYSTEM, ChunkType.MEMORY]:
+            if chunk.chunk_type == ChunkType.SYSTEM:
                 # 注入的内容 - 红色
                 output += f"{Fore.RED}{chunk.content}{Style.RESET_ALL}"
             elif chunk.chunk_type == ChunkType.ASSISTANT:
@@ -637,8 +606,8 @@ class ChunkManager:
         """
         editable = []
         for i, chunk in enumerate(self.chunks):
-            # 排除系统提示词和记忆（这些是注入的，不应该被用户编辑）
-            if chunk.chunk_type not in [ChunkType.SYSTEM, ChunkType.MEMORY]:
+            # 排除系统提示词（注入内容，不应该被用户编辑）
+            if chunk.chunk_type != ChunkType.SYSTEM:
                 editable.append((i, chunk))
         return editable
     

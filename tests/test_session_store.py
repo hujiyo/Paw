@@ -100,7 +100,7 @@ class SessionStoreTestCase(unittest.TestCase):
         self.assertIn("idx_sessions_updated_at", indexes)
         self.assertIn("idx_sessions_workspace_updated", indexes)
 
-    def test_default_path_is_isolated_from_memory_and_paw_databases(self):
+    def test_default_path_is_isolated_from_paw_database(self):
         fake_home = self.tmp_path / "home"
         fake_home.mkdir()
         with mock.patch.dict(
@@ -116,7 +116,6 @@ class SessionStoreTestCase(unittest.TestCase):
 
             self.assertTrue(expected_path.is_file())
             self.assertFalse((fake_home / ".paw" / "paw.db").exists())
-            self.assertFalse((fake_home / ".paw" / "conversations").exists())
             created_files = sorted(
                 path.relative_to(fake_home).as_posix()
                 for path in fake_home.rglob("*")
@@ -154,13 +153,13 @@ class SessionStoreTestCase(unittest.TestCase):
         empty = ChunkManager()
         system_only = ChunkManager()
         system_only.add_system_prompt("系统提示词不能当标题")
-        memory_only = ChunkManager()
-        memory_only.add_memory("记忆注入不能当标题")
+        thought_only = ChunkManager()
+        thought_only.add_thought("内部思考不能当标题")
         wake_only = ChunkManager()
         wake_only.add_user_input("[系统提示]: Paw闹铃启动...")
         wake_only.add_assistant_response("早上好")
 
-        for manager in (empty, system_only, memory_only, wake_only):
+        for manager in (empty, system_only, thought_only, wake_only):
             with self.subTest(manager=manager):
                 with self.assertRaises(EmptySessionError):
                     self.store.save(manager)
@@ -185,7 +184,6 @@ class SessionStoreTestCase(unittest.TestCase):
     def test_title_uses_first_valid_user_message_and_skips_system_messages(self):
         manager = ChunkManager()
         manager.add_system_prompt("系统提示词不应成为标题")
-        manager.add_memory("记忆注入不应成为标题")
         manager.add_user_input("[系统提示]: 自动唤醒")
         manager.add_assistant_response("被唤醒后的回复")
         manager.add_user_input("  第一行真实问题\n\n   第二行   带空格  ")
@@ -485,7 +483,6 @@ class SessionStoreTestCase(unittest.TestCase):
             tools_schema=copy.deepcopy(make_manager().tools_schema),
         )
         manager.add_system_prompt("系统提示词")
-        manager.add_memory("记忆")
         manager.add_user_input("第一条问题")
         manager.add_thought("思考")
         manager.add_tool_call("工具调用")

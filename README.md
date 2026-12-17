@@ -1,6 +1,6 @@
 # Paw
 
-Paw 是一个运行在终端里的本地 Agent harness：通过工具调用操作文件、终端和网页，通过 SQLite 持久化会话，支持 OpenAI / Anthropic / Azure 协议、流式输出、推理内容展示、会话恢复、Skills、多模式和受控的记忆召回。
+Paw 是一个运行在终端里的本地 Agent harness：通过工具调用操作文件、终端和网页，通过 SQLite 持久化会话，支持 OpenAI / Anthropic / Azure 协议、流式输出、推理内容展示、会话恢复、Skills 和多模式。
 
 当前代码基线是本地 `new_main` 分支。
 
@@ -29,10 +29,6 @@ api:
   max_tokens: 8192
   show_reasoning: true
   extra_body: {}
-
-recall:
-  enabled: true
-  threshold: 0.36
 
 terminal:
   buffer_size: 24
@@ -96,8 +92,6 @@ tool_execution:
 | `/chunks` | 查看当前语块和上下文视图（调试） |
 | `/messages` | 查看发给模型的完整消息列表（调试） |
 | `/edit` | 进入对话历史编辑界面；退出后清屏并重绘历史 |
-| `/memory` | 查看记忆系统状态 |
-| `/memory edit` | 进入记忆管理界面 |
 | `/context`、`/ctx` | 手动触发上下文编辑分支 |
 | `/context stats` | 查看上下文管理统计 |
 
@@ -106,6 +100,8 @@ tool_execution:
 会话会自动保存到 `~/.paw/sessions/sessions.sqlite3`。每轮用户输入、助手回复、工具结果、编辑操作、模式切换和上下文修改后都会落盘；退出或输入结束时再次保存。
 
 会话记录包含标题、工作目录、模型、模式、消息数量、轮次数和完整语块快照。启动时使用 `--resume` 或在会话中用 `/load` 可恢复上下文、模型、模式和 Todo 计划。Shell 进程本身不会被恢复，载入旧会话后共享终端处于关闭状态。
+
+会话历史只在当前会话上下文中使用。Paw 不包含自动记忆、Embedding 检索或回忆意图判断，也不会把其他会话的内容悄悄注入系统提示词。需要过往信息时，由模型自行调用基础工具查找它能访问到的文件和资料；持久化的会话记录只用于显式恢复。
 
 ### 工具执行与中断
 
@@ -122,18 +118,6 @@ tool_execution:
 技能目录为 `~/.paw/skills/<目录名>/`，目录中应有 `SKILL.md`（YAML frontmatter 可包含 `name` 和 `description`），可选 `reference.md`、`examples.md` 和 `scripts/`。
 
 系统提示词会自动列出可用技能。模型通过 `load_skill` 读取技能说明，通过 `run_skill_script` 执行技能脚本。脚本仅允许技能内 `scripts/` 下的 `.py`、`.sh`、`.bat`、`.ps1`、`.js`，拒绝绝对路径和路径穿越；非零退出码和超时会返回明确错误。
-
-## 记忆
-
-记忆系统使用可选的 Embedding 服务：
-
-- `embeddings.url` 和 `embeddings.model` 配置为 LM Studio 兼容的 Embeddings 接口时，使用外部 Embedding 与 SQLite 存储，默认位于 `~/.paw/conversations/conversations.sqlite3`。
-- 用户规则来自 `~/.paw/rules.yaml`，项目规范来自 `{工作目录}/.paw/conventions.yaml`，始终可以注入系统提示词。
-- `recall.enabled` 控制是否进行历史回忆。
-- 开启时，先用一条“回忆意图”锚点判断当前输入是否需要历史信息；达到 `recall.threshold` 才进行真正的历史检索。`recall.enabled=false` 时完全跳过检索和意图判断。
-- Embedding 或召回失败会明确报告并跳过本轮记忆增强，不影响模型对话；不会伪装成检索成功。
-
-当前 LM Studio 的 Embeddings 服务未启动时，历史召回和记忆写入会提示失败；需要先启动 LM Studio 并加载对应模型。
 
 ## 工作目录与共享终端
 
@@ -158,7 +142,6 @@ tool_definitions.py    工具 schema 与注册
 tool_registry.py       工具注册表
 terminal.py            线程化共享终端
 chunk_system.py        语块、上下文导出与快照恢复
-memory.py              规则、向量存储、召回门控
 mode_prompts.py        default / coding / chatting / learning 提示词
 prompts.py             身份、系统提示词与命令帮助
 web_tools.py           Web 搜索与网页阅读
@@ -176,11 +159,10 @@ tests/                 单元测试与回环模型服务集成测试
 .\myvenv\Scripts\python.exe -m unittest discover -s tests -t . -v
 ```
 
-测试不访问真实模型服务，使用临时 HOME、临时会话库和只监听本机回环地址的脚本化模型服务；覆盖协议适配、流式推理与工具调用、会话保存/恢复/删除、模式、重试与继续、工具超时、终端缓冲、Skills、记忆门控等。
+测试不访问真实模型服务，使用临时 HOME、临时会话库和只监听本机回环地址的脚本化模型服务；覆盖协议适配、流式推理与工具调用、会话保存/恢复/删除、模式、重试与继续、工具超时、终端缓冲、Skills 等。
 
 ## 已知边界
 
 - Anthropic 适配当前处理文本消息、`tool_use` 和 `tool_result`，不包含图片/多模态内容块。
-- 模型的推理内容只在终端中显示，不写入会话上下文或记忆。
+- 模型的推理内容只在终端中显示，不写入会话上下文。
 - 流式输出中途失败时，当前门面会返回明确错误；尚未保存的已输出片段不会补成完整回复。
-- `/retry` 和 `/continue` 会开始新的模型调用；是否重复保存到长期记忆取决于 Embedding 服务是否可用。

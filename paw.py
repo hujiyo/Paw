@@ -36,7 +36,6 @@ from web_tools import WebTools
 from tool_registry import ToolRegistry
 from prompts import SystemPrompts, UIPrompts, ToolPrompts
 from ui import UI
-from memory import MemoryManager
 from branch_executor import AutoContextManager
 from call import LLMClient, LLMConfig
 from config_utils import resolve_api_key
@@ -138,18 +137,13 @@ class Paw:
         self.chunk_manager = ChunkManager(max_tokens=64000, tools_schema=TOOLS_SCHEMA)
         _mark("ChunkManager 初始化")
 
-        # 记忆系统：延迟初始化到 run() 里
-        # 避免首次运行下载/加载 embedding 导致冷启动卡住进不了首屏
-        self.memory_manager = None
-        
-        # 会话ID（用于记忆整理）
+        # 会话状态
         import uuid
         self.session_id = str(uuid.uuid4())[:8]
         self.current_session_id: Optional[str] = None
         self.current_mode: str = 'default'
         self.session_store = SessionStore()
         self._startup_resume = None
-        self._background_tasks = set()
         self._turn_active = False
         self._stop_requested = False
         self._main_task = None
@@ -229,8 +223,6 @@ class Paw:
         self.chunk_manager.clear()
         self.current_session_id = self._new_session_meta()["session_id"]
         self.system_prompt = self._create_system_prompt()
-        if self.memory_manager is not None:
-            self.memory_manager.clear_recalled()
         if self.context_manager is not None:
             self.context_manager.branch_manager.main_chunk_manager = self.chunk_manager
 
@@ -324,11 +316,6 @@ class Paw:
             self.workspace_dir = workspace
             self.workspace_name = workspace.name
             self.tools.sandbox_dir = workspace
-            if self.memory_manager is not None:
-                self.memory_manager.project_path = workspace
-                self.memory_manager.project_dir = workspace / ".paw"
-                self.memory_manager.project_conventions_file = self.memory_manager.project_dir / "conventions.yaml"
-                self.memory_manager.reload_rules()
         self.system_prompt = self._create_system_prompt()
         if self.autostatus is not None:
             self.autostatus.model = self.model
@@ -412,12 +399,6 @@ class Paw:
         skills_prompt = self.tools.get_skills_prompt()
         if skills_prompt:
             prompt = prompt + "\n\n" + skills_prompt
-        
-        # 注入记忆（如果有）
-        if self.memory_manager is not None:
-            memory_prompt = self.memory_manager.get_memory_prompt()
-            if memory_prompt:
-                prompt = prompt + "\n\n" + memory_prompt
         
         # 如果需要，注入动态状态
         if include_state and self.autostatus is not None:
@@ -887,78 +868,6 @@ class Paw:
         status_msg = UIPrompts.get_status_messages()["history_cleared"]
         self.ui.print_dim(status_msg)
     
-    def _show_memory_status(self):
-        """显示记忆系统状态"""
-        if self.memory_manager is None:
-            self.ui.print_dim("[记忆] 记忆系统未启用")
-            return
-        stats = self.memory_manager.get_stats()
-        
-        print("\n" + "="*50)
-        print("记忆系统 (RAG)")
-        print("="*50)
-        
-        # 规则
-        rules = stats["rules"]
-        print(f"\n[规则] (永远注入)")
-        print(f"   用户规则: {rules['user_rules_count']} 条 ({self.memory_manager.user_rules_file})")
-        print(f"   项目规范: {rules['project_conventions_count']} 条 ({self.memory_manager.project_conventions_file})")
-        
-        # 对话存储
-        convs = stats["conversations"]
-        print(f"\n[对话记录] (RAG 检索)")
-        print(f"   总对话数: {convs['total_conversations']} 条")
-        print(f"   存储路径: {convs['storage_path']}")
-        
-        # 活跃记忆统计（从 recall_manager 获取）
-        recall_stats = stats.get("recall", {})
-        if recall_stats:
-            print(f"   活跃记忆: {recall_stats.get('active_count', 0)} 条")
-        
-        # 显示规则内容
-        rules_prompt = self.memory_manager.get_rules_prompt()
-        if rules_prompt:
-            print(f"\n[规则内容]")
-            print("-"*50)
-            print(rules_prompt[:500])
-            if len(rules_prompt) > 500:
-                print(f"... (共 {len(rules_prompt)} 字符)")
-        
-        print("="*50 + "\n")
-    
-    def _save_conversation(self, user_message: str, assistant_message: str):
-        """保存一轮对话到记忆系统"""
-        if not user_message or not assistant_message:
-            return
-        if self.memory_manager is None:
-            return
-        # 过滤掉系统消息
-        if user_message.startswith("[系统"):
-            return
-        try:
-            # 新记忆后端可能需要异步保存（LM Studio embeddings + SQLite）
-            # 这里保持接口不阻塞主流程：失败则降级跳过
-            if hasattr(self.memory_manager, "save_conversation_async"):
-                task = asyncio.create_task(self._save_conversation_async(user_message, assistant_message))
-                self._background_tasks.add(task)
-                task.add_done_callback(self._background_tasks.discard)
-            else:
-                self.memory_manager.save_conversation(
-                    user_message=user_message,
-                    assistant_message=assistant_message
-                )
-        except Exception as e:
-            self.ui.print_dim(f"[Memory] 保存对话失败: {e}")
-
-    async def _save_conversation_async(self, user_message: str, assistant_message: str) -> None:
-        try:
-            await self.memory_manager.save_conversation_async(
-                user_message=user_message,
-                assistant_message=assistant_message,
-            )
-        except Exception as e:
-            self.ui.print_dim(f"[Memory] 保存对话失败: {e}")
-    
     def _drop_pending_tool_calls(self, pending_ids: List[str]) -> None:
         """移除尚未完成的工具调用，避免留下没有结果的 tool_calls。"""
         pending = {call_id for call_id in pending_ids if call_id}
@@ -1015,41 +924,7 @@ class Paw:
             self.chunk_manager.add_user_input(user_input)
             self._persist_session()
         
-        # 1. 生命值递减：衰减已有记忆
-        try:
-            forgotten = self.memory_manager.tick_recall() if self.memory_manager else []
-            if forgotten:
-                self.ui.print_dim(f"[Memory] 遗忘了 {len(forgotten)} 条记忆")
-        except Exception as e:
-            self.ui.print_dim(f"[Memory] 记忆衰减失败(已跳过): {e}")
-        
-        # 2. RAG 检索 + 唤醒记忆（生命值递减法）
-        # 新机制：高相关记忆持续被唤醒 -> 生命值高 -> 长期保留
-        #        临时记忆只被唤醒一次 -> 几轮后自然遗忘
-        if self.memory_manager and (not user_input.startswith("[系统")):
-            try:
-                if hasattr(self.memory_manager, "recall_async"):
-                    new_recalled = await self.memory_manager.recall_async(user_input, n_results=3, min_score=0.4)
-                else:
-                    new_recalled = self.memory_manager.recall(user_input, n_results=3, min_score=0.4)
-                if new_recalled:
-                    self.ui.print_dim(f"[Memory] 新唤醒 {new_recalled} 条记忆")
-            except Exception as e:
-                # embeddings 服务不可用/超时等，直接降级，不影响对话
-                self.ui.print_dim(f"[Memory] 记忆检索失败(已降级跳过): {e}")
-        
-        # 3. 获取当前活跃记忆的提示词
-        recalled_prefix = ""
-        if self.memory_manager:
-            try:
-                recalled_prefix = self.memory_manager.get_recalled_prompt()
-                if recalled_prefix:
-                    stats = self.memory_manager.recall_manager.get_stats()
-                    self.ui.print_dim(f"[Memory] 活跃记忆: {stats['active_count']} 条, {stats['capacity_ratio']}")
-            except Exception as e:
-                self.ui.print_dim(f"[Memory] 获取活跃记忆失败(已跳过): {e}")
-        
-        # 2. 主循环（无步数限制）
+        # 主循环（无步数限制）
         step_count = 0
         final_response = ""
         turn_finish_reason = "stop"
@@ -1068,16 +943,6 @@ class Paw:
             # 从chunk_manager获取上下文消息
             messages = self.chunk_manager.get_context_for_llm()
             
-            # 如果有活跃记忆，作为独立的 assistant 消息块添加（仅第一步）
-            # 注意：这是临时添加到 messages 中，不保存到历史记录
-            # 这样 LLM 不会学习模仿 <recall> 格式
-            use_recall = recalled_prefix and step_count == 1
-            if use_recall:
-                messages.append({
-                    "role": "assistant",
-                    "content": recalled_prefix
-                })
-            
             # 调用支持Function Calling的API
             assistant_message = await self._call_llm_with_tools(messages)
             
@@ -1092,7 +957,7 @@ class Paw:
                 return ""
             
             
-            # 添加assistant消息到chunk_manager（不包含recall，保持历史干净）
+            # 添加assistant消息到chunk_manager
             if content or tool_calls:
                 self.chunk_manager.add_assistant_response(content, tool_calls=tool_calls)
                 self._persist_session()
@@ -1210,10 +1075,6 @@ class Paw:
                 # 有工具调用，重置计数
                 no_action_count = 0
         
-        # 保存对话到记忆系统
-        if final_response and not user_input.startswith("[系统") and turn_finish_reason not in ("error", "stopped"):
-            self._save_conversation(user_input, final_response)
-        
         # 评估状态（使用独立的API调用）
         if self.autostatus is not None and turn_finish_reason not in ("error", "stopped"):
             try:
@@ -1305,85 +1166,6 @@ class Paw:
             self.model,
             self.autostatus.current_state if self.autostatus else None
         )
-    
-    async def _enter_memory_edit_mode(self, search_keyword: str = None):
-        """进入记忆管理模式
-        
-        Args:
-            search_keyword: 搜索关键词（可选，用于过滤显示）
-        """
-        if self.memory_manager is None:
-            self.ui.print_dim("[记忆] 记忆系统未启用")
-            return
-        current_index = 0
-        
-        while True:
-            # 获取记忆列表
-            if search_keyword:
-                # 使用 RAG 搜索
-                conversations = self.memory_manager.conversation_store.search(
-                    query=search_keyword,
-                    n_results=50,
-                    min_score=0.2
-                )
-            else:
-                # 列出所有记忆
-                conversations = self.memory_manager.conversation_store.list_all(limit=100)
-            
-            if not conversations and not search_keyword:
-                self.ui.print_dim("没有记忆记录")
-                return
-            
-            # 确保索引有效
-            if current_index >= len(conversations):
-                current_index = max(0, len(conversations) - 1)
-            
-            # 显示记忆管理界面
-            action, doc_id, extra_data = self.ui.show_memory_editor(conversations, current_index)
-            
-            if action == 'quit':
-                break
-            
-            elif action == 'delete':
-                # 删除单条记忆
-                success = self.memory_manager.conversation_store.delete(doc_id)
-                self.ui.show_memory_result('delete', success)
-                if success and current_index > 0:
-                    current_index -= 1
-            
-            elif action == 'delete_batch':
-                # 批量删除
-                doc_ids = extra_data
-                deleted = self.memory_manager.conversation_store.delete_batch(doc_ids)
-                self.ui.show_memory_result('delete_batch', deleted > 0, f"(删除了 {deleted} 条)")
-                current_index = 0
-            
-            elif action == 'clean_duplicates':
-                # 清理重复记忆
-                duplicates = self.memory_manager.conversation_store.find_duplicates(threshold=0.9)
-                if not duplicates:
-                    self.ui.print_dim("没有发现重复记忆")
-                    continue
-                
-                # 每组保留第一条，删除其余
-                to_delete = []
-                for group in duplicates:
-                    to_delete.extend(group[1:])  # 保留第一条
-                
-                if to_delete:
-                    deleted = self.memory_manager.conversation_store.delete_batch(to_delete)
-                    self.ui.show_memory_result('clean_duplicates', deleted > 0, f"(清理了 {deleted} 条重复记忆)")
-                current_index = 0
-            
-            elif action == 'search':
-                # 搜索记忆
-                search_keyword = extra_data
-                current_index = 0
-                # 继续循环，使用新的搜索关键词
-        
-        # 退出记忆管理模式
-        if search_keyword:
-            self.ui.print_dim(f"已退出搜索模式")
     
     async def _enter_context_branch_mode(self, instruction: str = None):
         """进入上下文编辑分支模式
@@ -1535,29 +1317,6 @@ class Paw:
         self.ui.print_welcome()
         self.ui.show_status_bar(self.model, self.autostatus.current_state if self.autostatus else None)
 
-        # 记忆系统延迟初始化：确保先进入首屏
-        if self.memory_manager is None:
-            try:
-                self.ui.print_dim("[Memory] 正在初始化记忆系统（首次可能较慢）...")
-                config = self._load_config()
-                emb_cfg = (config.get('embeddings') or {})
-                embedding_model = emb_cfg.get('model') or "paraphrase-multilingual-MiniLM-L12-v2"
-                embeddings_url = emb_cfg.get('url')
-                embeddings_model = emb_cfg.get('model')
-                self.memory_manager = MemoryManager(
-                    project_path=self.workspace_dir,
-                    embedding_model=embedding_model,
-                    embeddings_url=embeddings_url,
-                    embeddings_model=embeddings_model,
-                    embeddings_api_key=self.api_key,
-                    recall_config=config.get('recall'),
-                )
-                # 记忆系统初始化完成后，重建 system_prompt 以注入记忆
-                self.system_prompt = self._create_system_prompt()
-            except Exception as e:
-                self.ui.print_error(f"[Memory] 初始化失败，将以无记忆模式运行: {e}")
-                self.memory_manager = None
-
         # 按命令行的 --resume 恢复指定会话或最近的会话
         resume_target = getattr(self, "_startup_resume", None)
         if resume_target:
@@ -1662,16 +1421,6 @@ class Paw:
                 if user_input == '/edit':
                     # 进入对话编辑模式
                     await self._enter_edit_mode()
-                    continue
-                
-                if user_input == '/memory edit':
-                    # 进入记忆管理模式
-                    await self._enter_memory_edit_mode()
-                    continue
-                
-                if user_input == '/memory':
-                    # 显示记忆系统状态
-                    self._show_memory_status()
                     continue
                 
                 if user_input == '/save':
@@ -1821,10 +1570,6 @@ class Paw:
                 self.ui.print_error(f"Error: {e}")
 
         self._persist_session()
-        if self._background_tasks:
-            _, pending = await asyncio.wait(self._background_tasks, timeout=3.0)
-            for task in pending:
-                task.cancel()
         if self.tools.async_shell.is_shell_open():
             self.tools.close()
 

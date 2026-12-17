@@ -38,11 +38,6 @@ def make_config(server: FakeLLMServer, *, key_env="PAW_E2E_KEY") -> dict:
             "show_reasoning": True,
             "extra_body": {},
         },
-        "embeddings": {
-            "url": f"{server.base_url}/embeddings",
-            "model": "fake-embed",
-        },
-        "recall": {"enabled": False, "threshold": 0.36},
         "terminal": {"shell": "powershell", "encoding": "utf-8", "buffer_size": 24},
         "tool_execution": {"timeout": 2.0},
         "web": {"search_engine": "duckduckgo", "max_results": 5, "page_size": 4096, "use_jina_reader": False},

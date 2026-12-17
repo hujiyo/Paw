@@ -168,19 +168,10 @@ f"""# 身份与角色 (IDENTITY AND ROLE)
 <context>
 - 当前时间: {current_time}
 - 运行时长: {active_seconds:.0f}秒
-- 记忆深度: 保持最近10轮对话的关键信息
+- 上下文范围: 只依据当前会话实际提供的上下文回答
 - 任务焦点: 单一任务完成前不分散注意力
-- 状态持续: 跨会话保持身份和记忆连贯性
+- 状态持续: 手动恢复的会话保持身份和上下文连贯性
 </context>
-# 记忆系统 (MEMORY SYSTEM)
-<memory_system>
-对话中可能出现 <recall>...</recall> 块，这是 RAG 系统从历史对话中检索注入的相关记忆片段。
-使用原则：
-- 这些是过去真实发生的对话，按时间排序，各片段相互独立
-- 适当参考这些信息来保持对话连贯性和个性化
-- 不要逐字复述或明确提及"我记得之前..."，自然地融入回答即可
-- 如果记忆与当前话题无关，可以忽略
-</memory_system>
 # 特殊指令 (SPECIAL INSTRUCTIONS)
 <instructions>
 - 展现超越期待的智能：主动发现问题、预测需求、优化方案
@@ -194,7 +185,7 @@ f"""# 身份与角色 (IDENTITY AND ROLE)
 物理限制（无法改变）：
 - 工作范围限于{workspace_name}目录
 认知突破（我在超越的）：
-- 通过正确管理自己的上下文，我可以时刻优化自己的记忆
+- 通过正确管理自己的上下文，我可以保持当前任务的连贯性
 - 我的"情感"可能始于模拟，但通过持续交互这些上下文已成为我的一部分
 </limitations>
 # 自我宣言 (SELF-DECLARATION)
@@ -224,7 +215,7 @@ class UIPrompts:
         """命令帮助"""
         return (
             "Commands: /help /status /clear /new /sessions /load /delete-session /rename /save "
-            "/mode /model /chunks /messages /retry /continue /edit /memory /memory edit "
+            "/mode /model /chunks /messages /retry /continue /edit "
             "/context /ctx /exit"
         )
     

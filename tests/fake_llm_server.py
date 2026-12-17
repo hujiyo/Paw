@@ -33,12 +33,6 @@ class _Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             self._send_json(400, {"error": "invalid json"})
             return
-        if self.path.split("?")[0].endswith("/embeddings"):
-            self._send_json(
-                200,
-                {"data": [{"embedding": [0.1, 0.2, 0.3], "index": 0}]},
-            )
-            return
         if not self.path.split("?")[0].endswith("/chat/completions"):
             self._send_json(404, {"error": "not found"})
             return
