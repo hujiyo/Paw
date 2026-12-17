@@ -15,8 +15,8 @@ class FileToolTests(unittest.TestCase):
         self.tools = BaseTools(str(self.root))
         self.addCleanup(self.tools.close)
 
-    def test_write_read_edit_and_full_replace(self):
-        result = self.tools.write_file("nested/demo.txt", "alpha\nbeta\nalpha\n")
+    def test_create_read_edit_and_existing_paths(self):
+        result = self.tools.create_file("nested/demo.txt", "alpha\nbeta\nalpha\n")
         self.assertIn("Success: Created", result)
         target = self.root / "nested" / "demo.txt"
         self.assertEqual(target.read_text(encoding="utf-8"), "alpha\nbeta\nalpha\n")
@@ -36,51 +36,49 @@ class FileToolTests(unittest.TestCase):
         self.assertIn("   2→beta", read_small)
         self.assertIn("Read lines 2-2 of 3", read_small)
 
-        replaced = self.tools.write_file("nested/demo.txt", "final\n")
-        self.assertIn("Success: Updated", replaced)
-        self.assertEqual(target.read_text(encoding="utf-8"), "final\n")
+        duplicate = self.tools.create_file("nested/demo.txt", "final\n")
+        self.assertEqual(duplicate, "Error: File already exists: nested/demo.txt")
+        self.assertEqual(target.read_text(encoding="utf-8"), "omega\nbeta\nomega\n")
 
-    def test_existing_file_requires_read_and_detects_external_change(self):
+        directory = self.tools.create_file("nested", "not a file")
+        self.assertEqual(directory, "Error: File already exists: nested")
+        self.assertTrue((self.root / "nested").is_dir())
+
+    def test_edit_uses_current_file_without_reading_first(self):
         target = self.root / "existing.txt"
         target.write_text("old1\nold2\n", encoding="utf-8")
 
-        before_read = self.tools.write_file("existing.txt", "replacement")
-        self.assertTrue(before_read.startswith("Error:"))
-        self.assertIn("read_file", before_read)
+        first = self.tools.edit_file("existing.txt", "old2", "changed")
+        self.assertIn("Replaced 1 occurrence(s)", first)
+        self.assertEqual(target.read_text(encoding="utf-8"), "old1\nchanged\n")
 
-        partial = self.tools.read_file("existing.txt", offset=2, limit=1)
-        self.assertIn("old2", partial)
-        allowed = self.tools.write_file("existing.txt", "replacement\n")
-        self.assertIn("Success: Updated", allowed)
-        self.assertEqual(target.read_text(encoding="utf-8"), "replacement\n")
+        target.write_text("old1\nchanged\nexternal\n", encoding="utf-8")
+        second = self.tools.edit_file("existing.txt", "changed", "updated")
+        self.assertIn("Replaced 1 occurrence(s)", second)
+        self.assertEqual(target.read_text(encoding="utf-8"), "old1\nupdated\nexternal\n")
 
-        target.write_text("changed on disk\n", encoding="utf-8")
-        stale = self.tools.edit_file("existing.txt", "changed", "updated")
-        self.assertTrue(stale.startswith("Error:"))
-        self.assertIn("changed on disk", stale)
+        self.tools.close()
+        resumed = BaseTools(str(self.root))
+        self.addCleanup(resumed.close)
+        third = resumed.edit_file("existing.txt", "external", "resumed")
+        self.assertIn("Replaced 1 occurrence(s)", third)
+        self.assertEqual(target.read_text(encoding="utf-8"), "old1\nupdated\nresumed\n")
 
-        self.tools.read_file("existing.txt")
-        refreshed = self.tools.edit_file("existing.txt", "changed", "updated")
-        self.assertIn("Replaced 1 occurrence(s)", refreshed)
-        self.assertEqual(target.read_text(encoding="utf-8"), "updated on disk\n")
-
-    def test_edit_requires_read_unique_match_and_atomic_failure(self):
+    def test_edit_requires_unique_match_and_failure_does_not_write(self):
         target = self.root / "sample.txt"
         target.write_text("foo foo\n", encoding="utf-8")
 
-        unread = self.tools.edit_file("sample.txt", "foo", "bar")
-        self.assertTrue(unread.startswith("Error:"))
-        self.assertIn("read_file", unread)
-
-        self.tools.read_file("sample.txt")
         ambiguous = self.tools.edit_file("sample.txt", "foo", "bar")
-        self.assertTrue(ambiguous.startswith("Error:"))
-        self.assertIn("occurs 2 times", ambiguous)
+        self.assertEqual(ambiguous, "Error: old_string matched 2 times")
         self.assertEqual(target.read_text(encoding="utf-8"), "foo foo\n")
 
         identical = self.tools.edit_file("sample.txt", "foo", "foo", replace_all=True)
         self.assertTrue(identical.startswith("Error:"))
         self.assertIn("different", identical)
+
+        missing = self.tools.edit_file("sample.txt", "absent", "bar")
+        self.assertEqual(missing, "Error: old_string not found")
+        self.assertEqual(target.read_text(encoding="utf-8"), "foo foo\n")
 
         replaced = self.tools.edit_file(
             "sample.txt", "foo", "bar", replace_all=True
@@ -88,7 +86,6 @@ class FileToolTests(unittest.TestCase):
         self.assertIn("Replaced 2 occurrence(s)", replaced)
         self.assertEqual(target.read_text(encoding="utf-8"), "bar bar\n")
 
-        # A successful edit refreshes the snapshot for a follow-up edit.
         follow_up = self.tools.edit_file("sample.txt", "bar bar", "baz")
         self.assertIn("Replaced 1 occurrence(s)", follow_up)
         self.assertEqual(target.read_text(encoding="utf-8"), "baz\n")
@@ -96,11 +93,6 @@ class FileToolTests(unittest.TestCase):
     def test_edit_preserves_crlf_and_utf8_bom(self):
         target = self.root / "windows.txt"
         target.write_bytes(b"\xef\xbb\xbfone\r\ntwo\r\nthree\r\n")
-
-        read = self.tools.read_file("windows.txt")
-        self.assertIn("one", read)
-        self.assertIn("two", read)
-        self.assertIn("three", read)
 
         edited = self.tools.edit_file(
             "windows.txt", "one\ntwo", "ONE\nTWO"
@@ -110,11 +102,6 @@ class FileToolTests(unittest.TestCase):
             target.read_bytes(),
             b"\xef\xbb\xbfONE\r\nTWO\r\nthree\r\n",
         )
-
-        self.assertIn(
-            "Success: Updated", self.tools.write_file("windows.txt", "x\ny\n")
-        )
-        self.assertEqual(target.read_bytes(), b"\xef\xbb\xbfx\r\ny\r\n")
 
     def test_read_range_truncation_and_out_of_range(self):
         target = self.root / "long.txt"
@@ -217,7 +204,7 @@ class FileToolTests(unittest.TestCase):
 
         for result in (
             self.tools.read_file("../outside.txt"),
-            self.tools.write_file("../outside.txt", "bad"),
+            self.tools.create_file("../outside.txt", "bad"),
             self.tools.glob("*", path=".."),
             self.tools.grep("x", path=".."),
         ):
@@ -228,8 +215,9 @@ class FileToolTests(unittest.TestCase):
 
     def test_public_file_tool_names_replace_old_crud_tools(self):
         names = [schema["function"]["name"] for schema in td.TOOLS_SCHEMA]
-        for name in ("read_file", "write_file", "edit_file", "glob", "grep"):
+        for name in ("read_file", "create_file", "edit_file", "glob", "grep"):
             self.assertIn(name, names)
+        self.assertNotIn("write_file", names)
         for old_name in (
             "write_to_file",
             "delete_file",
@@ -243,9 +231,10 @@ class FileToolTests(unittest.TestCase):
             schema["function"]["name"]: schema["function"] for schema in td.TOOLS_SCHEMA
         }
         self.assertIn("PARTIAL notice", functions["read_file"]["description"])
-        self.assertIn("read it with read_file", functions["write_file"]["description"])
+        self.assertIn("already exists", functions["create_file"]["description"])
         self.assertIn("exactly once", functions["edit_file"]["description"])
         self.assertIn("regular expression", functions["grep"]["description"])
+        self.assertFalse(hasattr(self.tools, "_file_snapshots"))
 
 
 if __name__ == "__main__":

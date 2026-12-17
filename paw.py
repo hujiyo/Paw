@@ -519,7 +519,7 @@ class Paw:
                 range_str = f"(all {total_lines}行)"
             return {'line1': f"{filename} {range_str}", 'line2': '', 'has_line2': False}
         
-        elif tool_name == "write_file":
+        elif tool_name == "create_file":
             path = args.get("file_path", "")
             filename = path.split('/')[-1].split('\\')[-1] if path else ""
             return {'line1': filename, 'line2': '', 'has_line2': False}

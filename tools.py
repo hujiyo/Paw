@@ -8,9 +8,7 @@ import shutil
 import yaml
 import glob as globlib
 import fnmatch
-import hashlib
 import re
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 import time
@@ -31,13 +29,6 @@ _READ_MAX_CHARS = 80_000
 _GLOB_MAX_RESULTS = 100
 _GREP_MAX_MATCHES = 100
 _GREP_MAX_LINE_CHARS = 500
-
-
-@dataclass(frozen=True)
-class _FileSnapshot:
-    """最近一次 read_file 看到的文件版本。"""
-
-    sha256: str
 
 
 def _normalize_newlines(text: str) -> str:
@@ -111,7 +102,6 @@ class BaseTools:
         terminal_config = config.get('terminal', {}) if config else {}
         # 命令的工作目录由 getter 在调用时读取，目录切换不影响已运行会话
         self.terminal = TerminalManager(lambda: self._sandbox_dir, terminal_config)
-        self._file_snapshots: Dict[Path, _FileSnapshot] = {}
 
     @property
     def sandbox_dir(self) -> Path:
@@ -171,8 +161,8 @@ class BaseTools:
         except ValueError:
             return str(path)
 
-    def _read_text_file(self, path: Path) -> Tuple[str, str, bool, bytes]:
-        """读取 UTF-8 文本，返回统一换行为 \\n 的文本、原换行符、BOM 状态和原始字节。"""
+    def _read_text_file(self, path: Path) -> Tuple[str, str, bool]:
+        """读取 UTF-8 文本，返回统一换行为 \\n 的文本、原换行符和 BOM 状态。"""
         raw = path.read_bytes()
         has_bom = raw.startswith(b"\xef\xbb\xbf")
         try:
@@ -182,7 +172,7 @@ class BaseTools:
                 f"{self._display_path(path)} is not valid UTF-8 text; use the terminal to inspect or convert it"
             ) from exc
         newline = "\r\n" if "\r\n" in text else "\n"
-        return _normalize_newlines(text), newline, has_bom, raw
+        return _normalize_newlines(text), newline, has_bom
 
     def _encode_text(self, text: str, newline: str, has_bom: bool) -> bytes:
         normalized = _normalize_newlines(text)
@@ -190,11 +180,6 @@ class BaseTools:
             normalized = normalized.replace("\n", newline)
         data = normalized.encode("utf-8")
         return (b"\xef\xbb\xbf" + data) if has_bom else data
-
-    def _record_file_snapshot(self, path: Path, raw: bytes) -> None:
-        self._file_snapshots[path] = _FileSnapshot(
-            sha256=hashlib.sha256(raw).hexdigest(),
-        )
 
     def read_file(self, file_path: str, offset: int = None, limit: int = None) -> str:
         """读取工作区内的 UTF-8 文本文件，返回带行号的内容。"""
@@ -206,7 +191,7 @@ class BaseTools:
             return f"Error: File not found: {file_path}"
 
         try:
-            text, _newline, _has_bom, raw = self._read_text_file(resolved_path)
+            text, _newline, _has_bom = self._read_text_file(resolved_path)
         except (OSError, ValueError) as exc:
             return f"Error: {exc}"
 
@@ -221,7 +206,6 @@ class BaseTools:
         if total_lines == 0:
             if start_line != 1:
                 return f"Error: offset {start_line} is beyond the end of the file (0 lines)"
-            self._record_file_snapshot(resolved_path, raw)
             return f"(empty file: {self._display_path(resolved_path)})"
         if start_line < 1:
             return "Error: offset must be a positive integer"
@@ -243,8 +227,6 @@ class BaseTools:
             numbered = numbered[:cut] + "…"
             truncated = True
 
-        self._record_file_snapshot(resolved_path, raw)
-
         if truncated:
             numbered += (
                 f"\n\n[PARTIAL view: output truncated; file has {total_lines} lines. "
@@ -257,8 +239,8 @@ class BaseTools:
             )
         return numbered
     
-    def write_file(self, file_path: str, content: str) -> str:
-        """创建文件或替换已有文件的完整内容。"""
+    def create_file(self, file_path: str, content: str) -> str:
+        """新建文件；目标路径已存在时失败。"""
         if not isinstance(content, str):
             return "Error: content must be a string"
         try:
@@ -266,37 +248,21 @@ class BaseTools:
         except ValueError as exc:
             return f"Error: {exc}"
 
-        action = "Updated"
+        if resolved_path.exists() or resolved_path.is_symlink():
+            return f"Error: File already exists: {file_path}"
+
         try:
-            if resolved_path.exists():
-                if not resolved_path.is_file():
-                    return f"Error: Target is not a file: {file_path}"
-                _text, newline, has_bom, current_raw = self._read_text_file(resolved_path)
-                snapshot = self._file_snapshots.get(resolved_path)
-                if snapshot is None:
-                    return (
-                        f"Error: {self._display_path(resolved_path)} must be read with read_file "
-                        "before it can be replaced"
-                    )
-                if hashlib.sha256(current_raw).hexdigest() != snapshot.sha256:
-                    return (
-                        f"Error: {self._display_path(resolved_path)} changed on disk since it was read. "
-                        "Call read_file again before replacing it."
-                    )
-                raw = self._encode_text(content, newline, has_bom)
-                resolved_path.write_bytes(raw)
-            else:
-                resolved_path.parent.mkdir(parents=True, exist_ok=True)
-                raw = content.encode("utf-8")
-                with open(resolved_path, "xb") as handle:
-                    handle.write(raw)
-                action = "Created"
+            resolved_path.parent.mkdir(parents=True, exist_ok=True)
+            raw = content.encode("utf-8")
+            with open(resolved_path, "xb") as handle:
+                handle.write(raw)
+        except FileExistsError:
+            return f"Error: File already exists: {file_path}"
         except (OSError, ValueError) as exc:
             return f"Error: {exc}"
 
-        self._record_file_snapshot(resolved_path, raw)
         return (
-            f"Success: {action} {self._display_path(resolved_path)} "
+            f"Success: Created {self._display_path(resolved_path)} "
             f"({len(raw)} bytes)"
         )
 
@@ -307,7 +273,7 @@ class BaseTools:
         new_string: str,
         replace_all: bool = False,
     ) -> str:
-        """在已读取且未变化的文件中做精确字符串替换。"""
+        """在文件中做精确字符串替换。"""
         if not isinstance(old_string, str) or not old_string:
             return "Error: old_string must be a non-empty string"
         if not isinstance(new_string, str):
@@ -323,30 +289,16 @@ class BaseTools:
         if not resolved_path.is_file():
             return f"Error: File not found: {file_path}"
 
-        snapshot = self._file_snapshots.get(resolved_path)
-        if snapshot is None:
-            return (
-                f"Error: {self._display_path(resolved_path)} must be read with read_file "
-                "before it can be edited"
-            )
         try:
-            text, newline, has_bom, current_raw = self._read_text_file(resolved_path)
+            text, newline, has_bom = self._read_text_file(resolved_path)
         except (OSError, ValueError) as exc:
             return f"Error: {exc}"
-        if hashlib.sha256(current_raw).hexdigest() != snapshot.sha256:
-            return (
-                f"Error: {self._display_path(resolved_path)} changed on disk since it was read. "
-                "Call read_file again before editing it."
-            )
 
         occurrences = text.count(old_text)
         if occurrences == 0:
-            return "Error: old_string was not found in the file"
+            return "Error: old_string not found"
         if occurrences > 1 and not replace_all:
-            return (
-                f"Error: old_string occurs {occurrences} times. "
-                "Provide more surrounding context or set replace_all=true."
-            )
+            return f"Error: old_string matched {occurrences} times"
         if replace_all:
             updated = text.replace(old_text, new_text)
             replaced_count = occurrences
@@ -359,7 +311,6 @@ class BaseTools:
             resolved_path.write_bytes(raw)
         except OSError as exc:
             return f"Error: {exc}"
-        self._record_file_snapshot(resolved_path, raw)
         return (
             f"Success: Replaced {replaced_count} occurrence(s) in "
             f"{self._display_path(resolved_path)}"
@@ -953,9 +904,8 @@ class BaseTools:
         return "\n".join(sections)
 
     def reset_session_state(self):
-        """新会话或载入历史时关闭运行中终端，并清除文件读取版本。"""
+        """新会话或载入历史时关闭运行中终端。"""
         self.close()
-        self._file_snapshots.clear()
 
     def close(self):
         """关闭所有终端会话，释放进程和读取线程。可重复调用。"""

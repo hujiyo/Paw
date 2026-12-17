@@ -185,11 +185,7 @@ class TerminalSessionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             BaseTools(str(self.root), {"terminal": {"encoding": "not-a-real-codec"}})
 
-    def test_new_session_state_closes_terminal_and_clears_file_snapshots(self):
-        (self.root / "note.txt").write_text("hello\n", encoding="utf-8")
-        self.tools.read_file("note.txt")
-        self.assertIn((self.root / "note.txt").resolve(), self.tools._file_snapshots)
-
+    def test_new_session_state_closes_terminal(self):
         script = self.write_script(
             "sleep_reset.py",
             "import time\nprint('started', flush=True)\ntime.sleep(30)\n",
@@ -199,7 +195,6 @@ class TerminalSessionTests(unittest.TestCase):
 
         self.tools.reset_session_state()
         self.assertEqual(self.tools.terminal.active_session_ids, [])
-        self.assertEqual(self.tools._file_snapshots, {})
 
 
 if __name__ == "__main__":

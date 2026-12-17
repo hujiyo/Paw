@@ -31,7 +31,7 @@ SCHEMA_READ_FILE = {
     "type": "function",
     "function": {
         "name": "read_file",
-        "description": "Read a text file. Returns 1-indexed line numbers and an explicit PARTIAL notice when output is truncated. Use offset and limit to read a larger file in chunks.",
+        "description": "Read a text file. Returns content with 1-indexed line numbers; truncated output includes a PARTIAL notice.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -53,11 +53,11 @@ SCHEMA_READ_FILE = {
     }
 }
 
-SCHEMA_WRITE_FILE = {
+SCHEMA_CREATE_FILE = {
     "type": "function",
     "function": {
-        "name": "write_file",
-        "description": "Create a new file or replace an existing file's entire contents. Parent directories are created automatically. Before replacing a file, read it with read_file or write it with write_file in this session; the call fails if the file changed since then. Use edit_file for targeted changes.",
+        "name": "create_file",
+        "description": "Create a new file. Fails if the path already exists. Parent directories are created automatically.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -67,7 +67,7 @@ SCHEMA_WRITE_FILE = {
                 },
                 "content": {
                     "type": "string",
-                    "description": "The full text to write to the file."
+                    "description": "The content of the new file."
                 }
             },
             "required": ["file_path", "content"]
@@ -79,7 +79,7 @@ SCHEMA_EDIT_FILE = {
     "type": "function",
     "function": {
         "name": "edit_file",
-        "description": "Replace an exact string in a file. old_string must match exactly once unless replace_all is true; otherwise the call fails without changing the file. Read the file with read_file or write it with write_file before editing; the call fails if the file changed since then. Use write_file only to create or fully replace a file.",
+        "description": "Replace an exact string in an existing file. old_string must match exactly once unless replace_all is true.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -89,15 +89,15 @@ SCHEMA_EDIT_FILE = {
                 },
                 "old_string": {
                     "type": "string",
-                    "description": "The exact text to replace. It must occur once unless replace_all is true."
+                    "description": "The exact text to replace."
                 },
                 "new_string": {
                     "type": "string",
-                    "description": "The replacement text. It must differ from old_string."
+                    "description": "The replacement text."
                 },
                 "replace_all": {
                     "type": "boolean",
-                    "description": "Replace every exact match. Default false; when false, a non-unique match fails.",
+                    "description": "Replace all occurrences instead of requiring a unique match.",
                     "default": False
                 }
             },
@@ -110,7 +110,7 @@ SCHEMA_GLOB = {
     "type": "function",
     "function": {
         "name": "glob",
-        "description": "Find files and directories by glob pattern, such as `**/*.py`. Paths are relative to the workspace. Results are capped, and truncation is reported explicitly. Use grep to search file contents.",
+        "description": "Find files and directories by glob pattern. Paths are relative to the workspace.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -132,7 +132,7 @@ SCHEMA_GREP = {
     "type": "function",
     "function": {
         "name": "grep",
-        "description": "Search file contents using a regular expression. Use include to filter files with glob patterns. Returns path:line:text matches; results are capped with an explicit truncation notice. Use read_file to inspect surrounding lines.",
+        "description": "Search file contents using a regular expression.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -435,9 +435,9 @@ def register_all_tools(tools_instance):
     )
 
     register_tool(
-        name="write_file",
-        schema=SCHEMA_WRITE_FILE,
-        handler=tools_instance.write_file,
+        name="create_file",
+        schema=SCHEMA_CREATE_FILE,
+        handler=tools_instance.create_file,
         category="file"
     )
 
@@ -798,7 +798,7 @@ BRANCH_TOOL_NAMES = [
 # 主工具名称列表（便于批量激活/禁用）
 MAIN_TOOL_NAMES = [
     "read_file",
-    "write_file",
+    "create_file",
     "edit_file",
     "glob",
     "grep",
@@ -843,7 +843,7 @@ def deactivate_branch_mode():
 
 TOOLS_SCHEMA = [
     SCHEMA_READ_FILE,
-    SCHEMA_WRITE_FILE,
+    SCHEMA_CREATE_FILE,
     SCHEMA_EDIT_FILE,
     SCHEMA_GLOB,
     SCHEMA_GREP,

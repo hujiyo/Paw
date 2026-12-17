@@ -63,7 +63,7 @@ class ToolConfig:
     # 函数签名: (args: dict, result: Any) -> str
     #
     # 示例：
-    # - write_file: lambda args, r: f"✓ 写入 {args['file_path']}"
+    # - create_file: lambda args, r: f"✓ 创建 {args['file_path']}"
     # - grep: lambda args, r: truncate_results(r, max_lines=10)
     
     # === 元数据（可选）===
