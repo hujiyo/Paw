@@ -246,17 +246,23 @@ class ChunkManager:
         """添加用户输入"""
         return self.add_chunk(input_text, ChunkType.USER)
     
-    def add_assistant_response(self, response: str, tool_calls: Optional[List[Dict]] = None) -> Chunk:
+    def add_assistant_response(
+        self,
+        response: str,
+        tool_calls: Optional[List[Dict]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Chunk:
         """添加AI回复（生成）
         
         Args:
             response: 回复内容
             tool_calls: 工具调用列表（OpenAI格式）
+            metadata: 随消息保存的附加信息（例如展示过的思考）
         """
-        metadata = {}
+        data = copy.deepcopy(metadata) if metadata else {}
         if tool_calls:
-            metadata['tool_calls'] = tool_calls
-        return self.add_chunk(response or "", ChunkType.ASSISTANT, metadata=metadata)
+            data['tool_calls'] = tool_calls
+        return self.add_chunk(response or "", ChunkType.ASSISTANT, metadata=data)
     
     def add_thought(self, thought: str) -> Chunk:
         """添加AI思考（内部）"""

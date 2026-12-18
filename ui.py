@@ -6,6 +6,7 @@ UI系统 - Claude Code 风格重构版
 """
 
 import asyncio
+import json
 import os
 import sys
 import re
@@ -59,6 +60,175 @@ def _format_thinking_duration(seconds: float) -> str:
     return f"{hours}h {minutes}m"
 
 
+def format_tool_display(tool_name: str, result: str, args: Optional[Dict[str, Any]] = None) -> dict:
+    """把一次成功的工具执行结果转换为终端展示信息。"""
+    args = args or {}
+
+    if tool_name == "run_command":
+        cmd = args.get("command", "")[:60]
+        return {'line1': cmd, 'line2': '', 'has_line2': False, 'is_command': True}
+
+    elif tool_name == "interrupt_command":
+        session_id = args.get("session_id", "?")
+        return {'line1': f'session {session_id}', 'line2': '', 'has_line2': False}
+
+    elif tool_name == "write_stdin":
+        session_id = args.get("session_id", "?")
+        chars = args.get("chars", "")
+        action = "输入" if chars else "等待输出"
+        return {'line1': f'session {session_id} · {action}', 'line2': '', 'has_line2': False}
+
+    elif tool_name == "read_file":
+        path = args.get("file_path", "")
+        filename = path.split('/')[-1].split('\\')[-1] if path else ""
+        total_lines = result.count('\n') + 1 if result else 0
+        offset = args.get("offset")
+        limit = args.get("limit")
+        if offset and limit:
+            end = offset + limit - 1
+            range_str = f"({offset}-{end}/{total_lines})"
+        elif offset:
+            range_str = f"({offset}-end/{total_lines})"
+        else:
+            range_str = f"(all {total_lines}行)"
+        return {'line1': f"{filename} {range_str}", 'line2': '', 'has_line2': False}
+
+    elif tool_name == "create_file":
+        path = args.get("file_path", "")
+        filename = path.split('/')[-1].split('\\')[-1] if path else ""
+        return {'line1': filename, 'line2': '', 'has_line2': False}
+
+    elif tool_name == "edit_file":
+        path = args.get("file_path", "")
+        filename = path.split('/')[-1].split('\\')[-1] if path else ""
+        return {'line1': filename, 'line2': '', 'has_line2': False}
+
+    elif tool_name == "glob":
+        pattern = args.get("pattern", "")
+        lines = [
+            line for line in result.strip().split('\n')
+            if line and not line.startswith('[') and not line.startswith('No matches')
+        ]
+        if not lines:
+            return {'line1': f'"{pattern}" 无匹配', 'line2': '', 'has_line2': False}
+        names = [line.rstrip('/').split('/')[-1] for line in lines[:3]]
+        preview = ', '.join(names)
+        if len(lines) > 3:
+            preview += f'... (+{len(lines)-3})'
+        return {'line1': f'"{pattern}" {len(lines)}匹配', 'line2': preview, 'has_line2': True}
+
+    elif tool_name == "grep":
+        pattern = args.get("pattern", "")
+        result_text = result.strip()
+        if not result_text or result_text.startswith('No matches found'):
+            return {'line1': f'"{pattern}" 无匹配', 'line2': '', 'has_line2': False}
+        lines = [line for line in result_text.split('\n') if line and not line.startswith('[')]
+        first = lines[0] if lines else ''
+        summary = first[:60] + '...' if len(first) > 60 else first
+        if len(lines) > 1:
+            summary += f' (+{len(lines)-1})'
+        return {'line1': f'"{pattern}"', 'line2': summary, 'has_line2': True}
+
+    elif tool_name == "update_plan":
+        try:
+            data = json.loads(result) if isinstance(result, str) else result
+            if not data.get("success"):
+                return {'line1': data.get("error", "未知错误"), 'line2': '', 'has_line2': False}
+            completed = data.get("completed", 0)
+            total = data.get("total", 0)
+            explanation = data.get("explanation", "")
+            plan = data.get("plan", [])
+            line1 = f"{completed}/{total} completed"
+            if explanation:
+                line1 = f"{explanation} ({line1})"
+            if plan:
+                status_icons = {"pending": "○", "in_progress": "◉", "completed": "●"}
+                lines = []
+                for item in plan:
+                    icon = status_icons.get(item["status"], "○")
+                    step = item["step"][:50] + "..." if len(item["step"]) > 50 else item["step"]
+                    lines.append(f"{icon} {step}")
+                return {'line1': line1, 'line2': '\n'.join(lines), 'has_line2': True}
+            return {'line1': line1, 'line2': '', 'has_line2': False}
+        except Exception:
+            return {'line1': '计划已更新', 'line2': '', 'has_line2': False}
+
+    elif tool_name == "get_plan":
+        try:
+            data = json.loads(result) if isinstance(result, str) else result
+            plan = data.get("plan", [])
+            completed = data.get("completed", 0)
+            total = data.get("total", 0)
+            if not plan:
+                return {'line1': '无计划', 'line2': '', 'has_line2': False}
+            line1 = f"{completed}/{total} completed"
+            status_icons = {"pending": "○", "in_progress": "◉", "completed": "●"}
+            lines = []
+            for item in plan:
+                icon = status_icons.get(item["status"], "○")
+                step = item["step"][:50] + "..." if len(item["step"]) > 50 else item["step"]
+                lines.append(f"{icon} {step}")
+            return {'line1': line1, 'line2': '\n'.join(lines), 'has_line2': True}
+        except Exception:
+            return {'line1': '查询计划', 'line2': '', 'has_line2': False}
+
+    elif tool_name == "search_web":
+        query = args.get("query", "")
+        try:
+            data = json.loads(result) if isinstance(result, str) else result
+            results = data.get("results", [])
+            count = len(results)
+            if count == 0:
+                return {'line1': f'无结果 "{query}"', 'line2': '', 'has_line2': False}
+            lines = []
+            for r in results:
+                url_id = r.get("id", "????")
+                title = r.get("title", "")
+                if len(title) > 55:
+                    title = title[:52] + "..."
+                lines.append(f"[{url_id}] {title}")
+            return {'line1': f'{count}条 "{query}"', 'line2': '\n'.join(lines), 'has_line2': True}
+        except Exception:
+            return {'line1': f'"{query}"', 'line2': '', 'has_line2': False}
+
+    elif tool_name == "load_url_content":
+        url_arg = args.get("url", "")
+        try:
+            data = json.loads(result) if isinstance(result, str) else result
+            title = data.get("title", "无标题")[:40]
+            url_id = data.get("url_id", "")
+            pages = data.get("pages", [])
+            if url_id:
+                line1 = f"[{url_id}] {title}"
+            else:
+                line1 = title
+            if not pages:
+                return {'line1': line1, 'line2': '(空内容)', 'has_line2': True}
+            lines = []
+            for p in pages:
+                pid = p.get("page_id", "????")
+                summary = p.get("summary", "")
+                lines.append(f"[{pid}] {summary}")
+            return {'line1': line1, 'line2': '\n'.join(lines), 'has_line2': True}
+        except Exception:
+            return {'line1': url_arg[:40], 'line2': '', 'has_line2': False}
+
+    elif tool_name == "read_page":
+        page_id = args.get("page_id", "")
+        try:
+            data = json.loads(result) if isinstance(result, str) else result
+            page_num = data.get("page_num", "?")
+            total = data.get("total_pages", "?")
+            size = data.get("size", 0)
+            return {'line1': f"[{page_id}] 第{page_num}/{total}页 ({size}字节)", 'line2': '', 'has_line2': False}
+        except Exception:
+            return {'line1': f"[{page_id}]", 'line2': '', 'has_line2': False}
+
+    else:
+        brief = result.replace('\n', ' ')[:40]
+        return {'line1': brief, 'line2': '', 'has_line2': False}
+
+
 class ThinkingIndicator:
     """单行收起的思考状态：流式时旋转星标，结束后显示耗时。"""
 
@@ -68,6 +238,7 @@ class ThinkingIndicator:
         self._task = None
         self._started_at = None
         self._frame = 0
+        self.elapsed: Optional[float] = None
 
     def start(self) -> None:
         if self._task is not None:
@@ -87,6 +258,7 @@ class ThinkingIndicator:
             return
         elapsed = time.monotonic() - self._started_at
         self._started_at = None
+        self.elapsed = elapsed
         if self._task is not None:
             self._task.cancel()
         self.ui.finish_thinking(elapsed)
@@ -609,7 +781,7 @@ class UI:
         print(f"{self.COLORS['assistant_text']}{text}{Style.RESET_ALL}", end=end, flush=flush)
 
     def print_reasoning(self, text: str, end: str = '', flush: bool = False):
-        """打印模型推理过程（仅展示，不写入会话历史）"""
+        """按完整展开样式打印模型推理过程。"""
         print(f"{self.COLORS['dim']}{text}{Style.RESET_ALL}", end=end, flush=flush)
 
     def show_thinking(self, glyph: str):
@@ -626,6 +798,10 @@ class UI:
             f"\033[2K\r{self.COLORS['dim_text']}✻ Thought for {duration}{Style.RESET_ALL}\n"
         )
         sys.stdout.flush()
+
+    def show_reminder_indicator(self, source: str):
+        """显示上下文提醒的来源，不展开提醒正文。"""
+        print(f"{self.COLORS['dim']}↳ 上下文注入 · {source}{Style.RESET_ALL}")
 
     # ==================== 对话历史重渲染 ====================
     
@@ -645,7 +821,8 @@ class UI:
         self.print_welcome()
         self.show_status_bar(model)
         
-        # 重新渲染每个 chunk（保持与原始打印一致的格式）
+        # 重新渲染模型对话；系统提示词不展示，提醒只展示来源。
+        tool_call_args = {}
         for chunk in chunks:
             if chunk.chunk_type == ChunkType.USER:
                 # 用户消息：带 USER 徽章
@@ -653,8 +830,31 @@ class UI:
                 print(f"{header}{self.COLORS['user_text']}{chunk.content}{Style.RESET_ALL}")
                 
             elif chunk.chunk_type == ChunkType.ASSISTANT:
+                reasoning = chunk.metadata.get("reasoning")
+                if isinstance(reasoning, str) and reasoning:
+                    shown_as = chunk.metadata.get("reasoning_display")
+                    if shown_as == "full":
+                        self.print_reasoning("\n思考: " + reasoning)
+                    elif shown_as == "collapsed":
+                        seconds = chunk.metadata.get("reasoning_seconds")
+                        if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+                            self.finish_thinking(float(seconds))
                 # AI 回复：直接打印内容，无徽章（与流式输出一致）
-                print(f"{self.COLORS['assistant_text']}{chunk.content}{Style.RESET_ALL}")
+                if chunk.content:
+                    self.print_assistant(
+                        chunk.content,
+                        end='' if chunk.content.endswith('\n') else '\n',
+                    )
+                for tool_call in chunk.metadata.get("tool_calls") or []:
+                    call_id = tool_call.get("id")
+                    if not call_id:
+                        continue
+                    raw_args = (tool_call.get("function") or {}).get("arguments")
+                    try:
+                        args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                    except (TypeError, ValueError):
+                        args = {}
+                    tool_call_args[call_id] = args if isinstance(args, dict) else {}
                 
             elif chunk.chunk_type == ChunkType.TOOL_CALL:
                 # 工具调用
@@ -667,11 +867,16 @@ class UI:
                 print(f"{circle} {self.COLORS['tool_name']}{tool_name}{Style.RESET_ALL}")
                 
             elif chunk.chunk_type == ChunkType.TOOL_RESULT:
-                # 工具结果
-                result_preview = chunk.content.replace('\n', ' ')[:50]
-                if len(chunk.content) > 50:
-                    result_preview += "..."
-                print(f"    {self.COLORS['dim']}⎿ {result_preview}{Style.RESET_ALL}")
+                # 工具结果：使用与运行中相同的展示格式
+                tool_name = chunk.metadata.get("name") or "tool"
+                success = not chunk.content.startswith("错误: ")
+                if success:
+                    args = tool_call_args.get(chunk.metadata.get("tool_call_id"), {})
+                    display = format_tool_display(tool_name, chunk.content, args)
+                else:
+                    error = chunk.content[len("错误: "):]
+                    display = {'line1': error, 'line2': '', 'has_line2': False}
+                self.show_tool_result(tool_name, display, success=success)
 
             elif chunk.chunk_type == ChunkType.COMPACT:
                 print(
@@ -681,10 +886,7 @@ class UI:
 
             elif chunk.chunk_type == ChunkType.REMINDER:
                 source = chunk.metadata.get("source") or "reminder"
-                print(
-                    f"\n{self.COLORS['dim']}↳ 上下文注入 · {source}{Style.RESET_ALL}\n"
-                    f"{self.COLORS['dim']}{chunk.content}{Style.RESET_ALL}"
-                )
+                self.show_reminder_indicator(source)
 
     # ==================== 模型选择界面 ====================
     def show_model_list(self, models: List[str]):

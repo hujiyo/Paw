@@ -60,6 +60,9 @@ class SilentUI:
     def print_assistant(self, text, end="", flush=False):
         pass
 
+    def show_reminder_indicator(self, source):
+        pass
+
 
 class ReminderManagerTests(unittest.TestCase):
     def setUp(self):

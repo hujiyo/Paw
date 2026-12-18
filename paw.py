@@ -34,7 +34,7 @@ from tool_definitions import TOOLS_SCHEMA, register_all_tools, register_web_tool
 from web_tools import WebTools
 from tool_registry import ToolRegistry
 from prompts import SystemPrompts, UIPrompts, ToolPrompts
-from ui import UI, ThinkingIndicator
+from ui import UI, ThinkingIndicator, format_tool_display
 from branch_executor import AutoContextManager
 from call import LLMClient, LLMConfig
 from compaction import CompactionError, summarize_conversation
@@ -629,199 +629,6 @@ class Paw:
         
         return None
     
-    def _get_tool_display(self, tool_name: str, result: str, args: dict = None) -> dict:
-        """生成工具显示信息
-        
-        Returns:
-            {
-                'line1': 第一行内容,
-                'line2': 第二行内容(可选),
-                'has_line2': 是否有第二行
-            }
-        """
-        args = args or {}
-        
-        if tool_name == "run_command":
-            cmd = args.get("command", "")[:60]
-            return {'line1': cmd, 'line2': '', 'has_line2': False, 'is_command': True}
-        
-        elif tool_name == "interrupt_command":
-            session_id = args.get("session_id", "?")
-            return {'line1': f'session {session_id}', 'line2': '', 'has_line2': False}
-
-        elif tool_name == "write_stdin":
-            session_id = args.get("session_id", "?")
-            chars = args.get("chars", "")
-            action = "输入" if chars else "等待输出"
-            return {'line1': f'session {session_id} · {action}', 'line2': '', 'has_line2': False}
-        
-        elif tool_name == "read_file":
-            path = args.get("file_path", "")
-            filename = path.split('/')[-1].split('\\')[-1] if path else ""
-            total_lines = result.count('\n') + 1 if result else 0
-            offset = args.get("offset")
-            limit = args.get("limit")
-            if offset and limit:
-                end = offset + limit - 1
-                range_str = f"({offset}-{end}/{total_lines})"
-            elif offset:
-                range_str = f"({offset}-end/{total_lines})"
-            else:
-                range_str = f"(all {total_lines}行)"
-            return {'line1': f"{filename} {range_str}", 'line2': '', 'has_line2': False}
-        
-        elif tool_name == "create_file":
-            path = args.get("file_path", "")
-            filename = path.split('/')[-1].split('\\')[-1] if path else ""
-            return {'line1': filename, 'line2': '', 'has_line2': False}
-
-        elif tool_name == "edit_file":
-            path = args.get("file_path", "")
-            filename = path.split('/')[-1].split('\\')[-1] if path else ""
-            return {'line1': filename, 'line2': '', 'has_line2': False}
-
-        elif tool_name == "glob":
-            pattern = args.get("pattern", "")
-            lines = [
-                line for line in result.strip().split('\n')
-                if line and not line.startswith('[') and not line.startswith('No matches')
-            ]
-            if not lines:
-                return {'line1': f'"{pattern}" 无匹配', 'line2': '', 'has_line2': False}
-            names = [line.rstrip('/').split('/')[-1] for line in lines[:3]]
-            preview = ', '.join(names)
-            if len(lines) > 3:
-                preview += f'... (+{len(lines)-3})'
-            return {'line1': f'"{pattern}" {len(lines)}匹配', 'line2': preview, 'has_line2': True}
-
-        elif tool_name == "grep":
-            pattern = args.get("pattern", "")
-            result_text = result.strip()
-            if not result_text or result_text.startswith('No matches found'):
-                return {'line1': f'"{pattern}" 无匹配', 'line2': '', 'has_line2': False}
-            lines = [line for line in result_text.split('\n') if line and not line.startswith('[')]
-            first = lines[0] if lines else ''
-            summary = first[:60] + '...' if len(first) > 60 else first
-            if len(lines) > 1:
-                summary += f' (+{len(lines)-1})'
-            return {'line1': f'"{pattern}"', 'line2': summary, 'has_line2': True}
-
-        elif tool_name == "update_plan":
-            # 解析 JSON 结果
-            try:
-                data = json.loads(result) if isinstance(result, str) else result
-                if not data.get("success"):
-                    return {'line1': data.get("error", "未知错误"), 'line2': '', 'has_line2': False}
-                completed = data.get("completed", 0)
-                total = data.get("total", 0)
-                explanation = data.get("explanation", "")
-                plan = data.get("plan", [])
-                # line1: 进度摘要
-                line1 = f"{completed}/{total} completed"
-                if explanation:
-                    line1 = f"{explanation} ({line1})"
-                # line2: 每个步骤一行
-                if plan:
-                    status_icons = {"pending": "○", "in_progress": "◉", "completed": "●"}
-                    lines = []
-                    for item in plan:
-                        icon = status_icons.get(item["status"], "○")
-                        step = item["step"][:50] + "..." if len(item["step"]) > 50 else item["step"]
-                        lines.append(f"{icon} {step}")
-                    return {'line1': line1, 'line2': '\n'.join(lines), 'has_line2': True}
-                return {'line1': line1, 'line2': '', 'has_line2': False}
-            except:
-                return {'line1': '计划已更新', 'line2': '', 'has_line2': False}
-        
-        elif tool_name == "get_plan":
-            # 解析 JSON 结果
-            try:
-                data = json.loads(result) if isinstance(result, str) else result
-                plan = data.get("plan", [])
-                completed = data.get("completed", 0)
-                total = data.get("total", 0)
-                if not plan:
-                    return {'line1': '无计划', 'line2': '', 'has_line2': False}
-                # line1: 进度
-                line1 = f"{completed}/{total} completed"
-                # line2: 步骤列表
-                status_icons = {"pending": "○", "in_progress": "◉", "completed": "●"}
-                lines = []
-                for item in plan:
-                    icon = status_icons.get(item["status"], "○")
-                    step = item["step"][:50] + "..." if len(item["step"]) > 50 else item["step"]
-                    lines.append(f"{icon} {step}")
-                return {'line1': line1, 'line2': '\n'.join(lines), 'has_line2': True}
-            except:
-                return {'line1': '查询计划', 'line2': '', 'has_line2': False}
-        
-        elif tool_name == "search_web":
-            query = args.get("query", "")
-            # 解析 JSON 结果
-            try:
-                import json
-                data = json.loads(result) if isinstance(result, str) else result
-                results = data.get("results", [])
-                count = len(results)
-                if count == 0:
-                    return {'line1': f'无结果 "{query}"', 'line2': '', 'has_line2': False}
-                # 每行显示: [id] title
-                lines = []
-                for r in results:
-                    url_id = r.get("id", "????")
-                    title = r.get("title", "")
-                    if len(title) > 55:
-                        title = title[:52] + "..."
-                    lines.append(f"[{url_id}] {title}")
-                # 把条数放前面，query 放后面（会被截断）
-                return {'line1': f'{count}条 "{query}"', 'line2': '\n'.join(lines), 'has_line2': True}
-            except:
-                return {'line1': f'"{query}"', 'line2': '', 'has_line2': False}
-        
-        elif tool_name == "load_url_content":
-            url_arg = args.get("url", "")
-            # 解析 JSON 结果
-            try:
-                import json
-                data = json.loads(result) if isinstance(result, str) else result
-                title = data.get("title", "无标题")[:40]
-                url_id = data.get("url_id", "")
-                pages = data.get("pages", [])
-                # line1 显示: [url_id] title 或 title
-                if url_id:
-                    line1 = f"[{url_id}] {title}"
-                else:
-                    line1 = title
-                if not pages:
-                    return {'line1': line1, 'line2': '(空内容)', 'has_line2': True}
-                # 每行显示一个 page: page_id + summary（摘要最多30字，不截断）
-                lines = []
-                for p in pages:
-                    pid = p.get("page_id", "????")
-                    summary = p.get("summary", "")
-                    lines.append(f"[{pid}] {summary}")
-                return {'line1': line1, 'line2': '\n'.join(lines), 'has_line2': True}
-            except:
-                return {'line1': url_arg[:40], 'line2': '', 'has_line2': False}
-        
-        elif tool_name == "read_page":
-            page_id = args.get("page_id", "")
-            # 解析 JSON 结果
-            try:
-                import json
-                data = json.loads(result) if isinstance(result, str) else result
-                page_num = data.get("page_num", "?")
-                total = data.get("total_pages", "?")
-                size = data.get("size", 0)
-                return {'line1': f"[{page_id}] 第{page_num}/{total}页 ({size}字节)", 'line2': '', 'has_line2': False}
-            except:
-                return {'line1': f"[{page_id}]", 'line2': '', 'has_line2': False}
-        
-        else:
-            # 默认
-            brief = result.replace('\n', ' ')[:40]
-            return {'line1': brief, 'line2': '', 'has_line2': False}
-    
     async def _call_llm_with_tools(
         self, messages: List[Dict], tools: List[Dict]
     ) -> Dict[str, Any]:
@@ -839,15 +646,17 @@ class Paw:
         has_content = False
         last_chunk = ''
         accumulated = ''
+        reasoning_accumulated = ''
         reasoning_printed = False
         content_started = False
         indicator = None if self.show_reasoning else ThinkingIndicator(self.ui)
 
         def on_reasoning(text: str):
-            """流式推理回调：只展示，不写入会话上下文。"""
-            nonlocal reasoning_printed
+            """流式推理回调：即时展示，并保留展示过的内容供恢复。"""
+            nonlocal reasoning_printed, reasoning_accumulated
             if not text:
                 return
+            reasoning_accumulated += text
             if indicator is not None:
                 indicator.start()
                 return
@@ -870,7 +679,24 @@ class Paw:
             last_chunk = text
             accumulated += text
             self.ui.print_assistant(text, end='', flush=True)
-        
+
+        def reasoning_metadata(text: str) -> Dict[str, Any]:
+            """记录实际展示过的思考，供会话恢复时还原。"""
+            if not text:
+                return {}
+            if indicator is not None and indicator.elapsed is not None:
+                return {
+                    "reasoning": text,
+                    "reasoning_display": "collapsed",
+                    "reasoning_seconds": indicator.elapsed,
+                }
+            if reasoning_printed:
+                return {
+                    "reasoning": text,
+                    "reasoning_display": "full",
+                }
+            return {}
+
         # 使用统一的 LLM 客户端（传入当前 model，因为可能在运行时选择）
         try:
             try:
@@ -903,6 +729,7 @@ class Paw:
                     "content": accumulated or None,
                     "tool_calls": [],
                     "finish_reason": "stopped",
+                    **reasoning_metadata(reasoning_accumulated),
                 }
         finally:
             if indicator is not None:
@@ -932,7 +759,10 @@ class Paw:
             "role": "assistant",
             "content": response.content,
             "tool_calls": response.tool_calls,
-            "finish_reason": response.finish_reason
+            "finish_reason": response.finish_reason,
+            **reasoning_metadata(
+                reasoning_accumulated or getattr(response, "reasoning", None) or ""
+            ),
         }
     
     def _tool_timeout_for(self, tool_name: str, args: Dict[str, Any]) -> float:
@@ -1089,12 +919,17 @@ class Paw:
             # 每次请求前由所有子提醒判断是否追加新内容；提醒位于当前上下文末尾
             tools = get_tools_schema()
             self.chunk_manager.tools_schema = tools
-            if self.reminders.apply(
+            appended_reminders = self.reminders.apply(
                 self.chunk_manager,
                 workspace_dir=self.workspace_dir,
                 tool_schemas=tools,
                 turn_step=step_count,
-            ):
+            )
+            if appended_reminders:
+                for reminder_chunk in appended_reminders:
+                    self.ui.show_reminder_indicator(
+                        reminder_chunk.metadata.get("source") or "reminder"
+                    )
                 self._persist_session()
             messages = self.chunk_manager.get_context_for_llm()
             
@@ -1114,7 +949,20 @@ class Paw:
             
             # 添加assistant消息到chunk_manager
             if content or tool_calls:
-                self.chunk_manager.add_assistant_response(content, tool_calls=tool_calls)
+                assistant_metadata = {
+                    key: assistant_message[key]
+                    for key in (
+                        "reasoning",
+                        "reasoning_display",
+                        "reasoning_seconds",
+                    )
+                    if key in assistant_message
+                }
+                self.chunk_manager.add_assistant_response(
+                    content,
+                    tool_calls=tool_calls,
+                    metadata=assistant_metadata,
+                )
                 self._persist_session()
             if content:
                 final_response = content
@@ -1182,7 +1030,7 @@ class Paw:
                     if success:
                         result_text = str(result.get("result", ""))
                         # 获取显示信息
-                        display = self._get_tool_display(function_name, result_text, function_args)
+                        display = format_tool_display(function_name, result_text, function_args)
                         self.ui.show_tool_result(function_name, display, success=True)
                     else:
                         error_msg = result.get('error', '未知错误')

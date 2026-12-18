@@ -404,6 +404,119 @@ class CliHarnessE2ETests(unittest.TestCase):
         self.assertEqual(len(tool_messages), 1)
         self.assertIn("hello from note", str(tool_messages[0].get("content", "")))
 
+    def test_resume_redraw_matches_live_rendering(self):
+        (self.work / "note.txt").write_text("hello from note", encoding="utf-8")
+        (self.work / "AGENTS.md").write_text(
+            "SECRET_AGENTS_BODY_FOR_RESUME", encoding="utf-8"
+        )
+        turns = [
+            {
+                "reasoning": "先读取 note.txt",
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "call_read_redraw",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": '{"file_path":"note.txt"}',
+                        },
+                    }
+                ],
+            },
+            {"reasoning": "整理读取结果", "content": "文件已经读完了。"},
+        ]
+        tool_line = "● read_file note.txt (all 1行)"
+        time_marker = "↳ 上下文注入 · time-context"
+        agents_marker = "↳ 上下文注入 · agents-md"
+        with FakeLLMServer(turns) as first_server:
+            proc, live_out, err = self.run_cli(
+                first_server, "请读一下 note.txt\n/exit\n"
+            )
+            self.assertEqual(
+                proc.returncode, 0, msg=f"STDOUT:\n{live_out}\nSTDERR:\n{err}"
+            )
+            self.assertIn(tool_line, live_out)
+            self.assertEqual(live_out.count(time_marker), 1)
+            self.assertIn(agents_marker, live_out)
+            self.assertIn(time_marker + "\n" + agents_marker + "\n", live_out)
+            self.assertNotIn("SECRET_AGENTS_BODY_FOR_RESUME", live_out)
+            self.assertEqual(live_out.count("Thought for"), 2)
+
+        with FakeLLMServer([]) as resumed_server:
+            proc, resumed_out, err = self.run_cli(
+                resumed_server, "/exit\n", args=("--resume",)
+            )
+            self.assertEqual(
+                proc.returncode, 0, msg=f"STDOUT:\n{resumed_out}\nSTDERR:\n{err}"
+            )
+
+        self.assertIn(tool_line, resumed_out)
+        self.assertIn("文件已经读完了。", resumed_out)
+        self.assertEqual(resumed_out.count(time_marker), 1)
+        self.assertIn(agents_marker, resumed_out)
+        self.assertIn(time_marker + "\n" + agents_marker + "\n", resumed_out)
+        self.assertNotIn("系统在发送本请求前采样的当前时间", resumed_out)
+        self.assertNotIn("SECRET_AGENTS_BODY_FOR_RESUME", resumed_out)
+        self.assertNotIn("⎿    1→hello from note", resumed_out)
+        self.assertEqual(resumed_out.count("Thought for"), 2)
+        self.assertNotIn("先读取 note.txt", resumed_out)
+        self.assertNotIn("整理读取结果", resumed_out)
+
+    def test_resume_restores_collapsed_thinking(self):
+        reasoning = "折叠思考里的推理正文"
+        with FakeLLMServer([{"reasoning": reasoning, "content": "正文回答"}]) as server:
+            proc, live_out, err = self.run_cli(server, "你好\n/exit\n")
+            self.assertEqual(
+                proc.returncode, 0, msg=f"STDOUT:\n{live_out}\nSTDERR:\n{err}"
+            )
+            self.assertIn("Thought for", live_out)
+            self.assertNotIn(reasoning, live_out)
+
+        store = self.session_store()
+        record = store.load(store.list_sessions()[0]["session_id"])
+        assistant = next(
+            chunk for chunk in record.chunks if chunk["type"] == "assistant"
+        )
+        self.assertEqual(assistant["metadata"]["reasoning"], reasoning)
+        self.assertEqual(assistant["metadata"]["reasoning_display"], "collapsed")
+        self.assertIn("reasoning_seconds", assistant["metadata"])
+
+        with FakeLLMServer([]) as resumed_server:
+            proc, resumed_out, err = self.run_cli(
+                resumed_server, "/exit\n", args=("--resume",)
+            )
+            self.assertEqual(
+                proc.returncode, 0, msg=f"STDOUT:\n{resumed_out}\nSTDERR:\n{err}"
+            )
+
+        self.assertIn("Thought for", resumed_out)
+        self.assertNotIn(reasoning, resumed_out)
+
+    def test_resume_restores_expanded_thinking(self):
+        reasoning = "展开思考里的推理正文"
+        with FakeLLMServer([{"reasoning": reasoning, "content": "正文回答"}]) as server:
+            proc, live_out, err = self.run_cli(
+                server, "你好\n/exit\n", show_reasoning=True
+            )
+            self.assertEqual(
+                proc.returncode, 0, msg=f"STDOUT:\n{live_out}\nSTDERR:\n{err}"
+            )
+            self.assertIn("思考: " + reasoning, live_out)
+
+        with FakeLLMServer([]) as resumed_server:
+            proc, resumed_out, err = self.run_cli(
+                resumed_server,
+                "/exit\n",
+                args=("--resume",),
+                show_reasoning=True,
+            )
+            self.assertEqual(
+                proc.returncode, 0, msg=f"STDOUT:\n{resumed_out}\nSTDERR:\n{err}"
+            )
+
+        self.assertIn("思考: " + reasoning, resumed_out)
+
     def test_resume_rename_mode_and_status(self):
         modes = {
             "coding": {

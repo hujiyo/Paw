@@ -29,6 +29,7 @@ class ThinkingIndicatorTests(unittest.IsolatedAsyncioTestCase):
         indicator.stop()
         indicator.stop()
         await indicator.aclose()
+        self.assertIsNotNone(indicator.elapsed)
         shown_at_close = len(ui.shown)
         await asyncio.sleep(0.04)
 
