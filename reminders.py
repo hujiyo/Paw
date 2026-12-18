@@ -232,10 +232,13 @@ class AgentsFileReminder(ReminderSource):
         ]
 
 
-class ToolListReminder(ReminderSource):
-    """保留工具列表基准，在启用工具、定义或描述变化后告知模型。"""
+class ToolListChangesReminder(ReminderSource):
+    """首次观察只建立内存基线，工具清单实际变化后才追加变更提醒。"""
 
-    name = "tool-list"
+    name = "tool-list-changes"
+
+    def __init__(self):
+        self._baseline: Optional[Dict[str, str]] = None
 
     @staticmethod
     def _tool_hashes(tool_schemas: Sequence[Dict[str, Any]]) -> Dict[str, str]:
@@ -261,60 +264,46 @@ class ToolListReminder(ReminderSource):
         return hashes
 
     @staticmethod
-    def _signature(hashes: Dict[str, str]) -> str:
-        canonical = json.dumps(
-            hashes, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        )
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-    @staticmethod
     def _render_names(names: Sequence[str]) -> str:
         return ", ".join(names) if names else "（无）"
 
     def collect(self, context: ReminderContext) -> List[Reminder]:
-        hashes = self._tool_hashes(context.tool_schemas)
-        signature = self._signature(hashes)
-        names = sorted(hashes)
-        previous = _last_reminder(context.chunks, self.name)
-
-        if previous is not None and previous.metadata.get("signature") == signature:
+        current = self._tool_hashes(context.tool_schemas)
+        if self._baseline is None:
+            self._baseline = current
+            return []
+        if current == self._baseline:
             return []
 
-        lines = ["tool-list"]
-        if previous is None:
-            lines.append("当前启用的工具:")
-        else:
-            lines.append("可用工具列表已更新。")
-            old_tools = previous.metadata.get("tools")
-            if isinstance(old_tools, dict):
-                old_names = sorted(old_tools)
-                added = [name for name in names if name not in old_tools]
-                removed = [name for name in old_names if name not in hashes]
-                changed = [
-                    name
-                    for name in names
-                    if name in old_tools and old_tools[name] != hashes[name]
-                ]
-                if added:
-                    lines.append(f"新增: {self._render_names(added)}")
-                if removed:
-                    lines.append(f"移除: {self._render_names(removed)}")
-                if changed:
-                    lines.append(f"定义变更: {self._render_names(changed)}")
-            lines.append("当前启用的工具:")
-        lines.append(self._render_names(names))
-        content = "\n".join(lines)
+        added = sorted(name for name in current if name not in self._baseline)
+        removed = sorted(name for name in self._baseline if name not in current)
+        changed = sorted(
+            name
+            for name in current
+            if name in self._baseline and current[name] != self._baseline[name]
+        )
+        lines = [self.name, "工具清单已变化。"]
+        if added:
+            lines.append(f"新增: {self._render_names(added)}")
+        if removed:
+            lines.append(f"移除: {self._render_names(removed)}")
+        if changed:
+            lines.append(f"定义变更: {self._render_names(changed)}")
         return [
             Reminder(
                 self.name,
-                content,
-                {
-                    "signature": signature,
-                    "names": names,
-                    "tools": hashes,
-                },
+                "\n".join(lines),
+                {"tools": current},
             )
         ]
+
+    def acknowledge(self, delivered: Sequence[Reminder]) -> None:
+        for reminder in delivered:
+            if reminder.source != self.name:
+                continue
+            tools = reminder.metadata.get("tools")
+            if isinstance(tools, dict):
+                self._baseline = dict(tools)
 
 
 class SystemTriggerReminder(ReminderSource):
@@ -376,7 +365,7 @@ class ReminderManager:
         manager = cls(clock=clock)
         manager.register(TimeReminder())
         manager.register(AgentsFileReminder())
-        manager.register(ToolListReminder())
+        manager.register(ToolListChangesReminder())
         manager.register(SystemTriggerReminder())
         return manager
 
@@ -417,23 +406,6 @@ class ReminderManager:
         for source in self.sources:
             reminders.extend(source.collect(context))
         return reminders
-
-    def collect(
-        self,
-        chunk_manager: ChunkManager,
-        *,
-        workspace_dir: Path,
-        tool_schemas: Sequence[Dict[str, Any]],
-        turn_step: int,
-    ) -> List[Reminder]:
-        """返回本请求会追加的提醒，不修改会话或系统触发队列。"""
-        context = self._make_context(
-            chunk_manager,
-            workspace_dir=workspace_dir,
-            tool_schemas=tool_schemas,
-            turn_step=turn_step,
-        )
-        return self._collect(context)
 
     def apply(
         self,

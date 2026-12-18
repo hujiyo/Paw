@@ -18,7 +18,7 @@ from reminders import (
     ReminderManager,
     ReminderSource,
     SystemTriggerReminder,
-    ToolListReminder,
+    ToolListChangesReminder,
 )
 
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone(timedelta(hours=8)))
@@ -79,6 +79,7 @@ class ReminderManagerTests(unittest.TestCase):
         manager = ChunkManager(max_tokens=10000)
         manager.add_system_prompt("系统提示")
         manager.add_user_input("当前问题")
+        (self.workspace / "AGENTS.md").write_text("RULE_ACROSS_REMINDERS", encoding="utf-8")
         reminders = ReminderManager.create_default(clock=lambda: NOW)
 
         appended = self.apply(
@@ -87,7 +88,7 @@ class ReminderManagerTests(unittest.TestCase):
 
         self.assertEqual(
             [chunk.metadata["source"] for chunk in appended],
-            ["time-context", "tool-list"],
+            ["time-context", "agents-md"],
         )
         self.assertEqual(
             [chunk.chunk_type for chunk in manager.chunks],
@@ -108,7 +109,7 @@ class ReminderManagerTests(unittest.TestCase):
         )
         self.assertTrue(
             messages[3]["content"].startswith(
-                "<system-reminder>\ntool-list\n"
+                "<system-reminder>\nagents-md\n"
             )
         )
 
@@ -186,25 +187,20 @@ class ReminderManagerTests(unittest.TestCase):
             self.apply(reminders, manager)
         self.assertEqual(len(manager.chunks), 2)
 
-    def test_tool_list_baseline_and_changes_are_reminded(self):
+    def test_tool_list_changes_are_reminded_only_after_changes(self):
         manager = ChunkManager(max_tokens=10000)
         manager.add_system_prompt("系统提示")
         manager.add_user_input("问题")
         reminders = ReminderManager(clock=lambda: NOW)
-        reminders.register(ToolListReminder())
+        reminders.register(ToolListChangesReminder())
         read = schema("read_file")
         run = schema("run_command")
 
-        first = self.apply(reminders, manager, tool_schemas=[run, read])
-        self.assertEqual(len(first), 1)
-        self.assertEqual(first[0].metadata["names"], ["read_file", "run_command"])
-        self.assertIn("当前启用的工具:", first[0].content)
-        self.assertIn("read_file, run_command", first[0].content)
+        # 首次请求只建立内存基线，不向模型追加清单
         self.assertEqual(
-            self.apply(reminders, manager, tool_schemas=[read, run]), []
+            self.apply(reminders, manager, tool_schemas=[run, read]), []
         )
-
-        manager.add_compact_summary("旧上下文摘要")
+        self.assertEqual(len(manager.chunks), 2)
         self.assertEqual(
             self.apply(reminders, manager, tool_schemas=[read, run]), []
         )
@@ -212,20 +208,30 @@ class ReminderManagerTests(unittest.TestCase):
         write = schema("create_file")
         added = self.apply(reminders, manager, tool_schemas=[run, read, write])
         self.assertEqual(len(added), 1)
+        self.assertEqual(added[0].metadata["source"], "tool-list-changes")
         self.assertIn("新增: create_file", added[0].content)
-        self.assertIn("create_file, read_file, run_command", added[0].content)
+        self.assertNotIn("移除:", added[0].content)
+        self.assertEqual(
+            self.apply(reminders, manager, tool_schemas=[run, read, write]), []
+        )
+
+        # 压缩不会让未变化的工具清单再次冒出提醒
+        manager.add_compact_summary("旧上下文摘要")
+        self.assertEqual(
+            self.apply(reminders, manager, tool_schemas=[run, read, write]), []
+        )
 
         removed = self.apply(reminders, manager, tool_schemas=[run, write])
         self.assertEqual(len(removed), 1)
         self.assertIn("移除: read_file", removed[0].content)
+        self.assertEqual(
+            self.apply(reminders, manager, tool_schemas=[run, write]), []
+        )
 
         changed = self.apply(
             reminders,
             manager,
-            tool_schemas=[
-                run,
-                schema("create_file", description="更新后的描述"),
-            ],
+            tool_schemas=[run, schema("create_file", description="更新后的描述")],
         )
         self.assertEqual(len(changed), 1)
         self.assertIn("定义变更: create_file", changed[0].content)
@@ -233,10 +239,7 @@ class ReminderManagerTests(unittest.TestCase):
             self.apply(
                 reminders,
                 manager,
-                tool_schemas=[
-                    run,
-                    schema("create_file", description="更新后的描述"),
-                ],
+                tool_schemas=[run, schema("create_file", description="更新后的描述")],
             ),
             [],
         )
@@ -299,7 +302,7 @@ class ReminderManagerTests(unittest.TestCase):
 
 
 class PawReminderIntegrationTests(unittest.TestCase):
-    def test_requests_use_current_tools_and_append_reminders_after_user_input(self):
+    def test_requests_use_current_tools_and_remind_only_on_tool_changes(self):
         tmp = tempfile.TemporaryDirectory(prefix="paw-reminder-integration-")
         self.addCleanup(tmp.cleanup)
         chunk_manager = ChunkManager(max_tokens=10000)
@@ -340,35 +343,21 @@ class PawReminderIntegrationTests(unittest.TestCase):
                 "<system-reminder>\ntime-context\n"
             )
         )
-        self.assertTrue(
-            first_messages[3]["content"].startswith(
-                "<system-reminder>\ntool-list\n"
-            )
-        )
+        self.assertEqual(len(first_messages), 3)
         second_messages = fake_llm.calls[1]["messages"]
         self.assertEqual(second_messages[-2], {"role": "user", "content": "second question"})
         self.assertTrue(
             second_messages[-1]["content"].startswith(
-                "<system-reminder>\ntool-list\n"
+                "<system-reminder>\ntool-list-changes\n"
             )
         )
         self.assertIn("新增: create_file", second_messages[-1]["content"])
         self.assertEqual(
-            sum(
-                chunk.chunk_type == ChunkType.REMINDER
-                and chunk.metadata.get("source") == "time-context"
-                for chunk in chunk_manager.chunks
-            ),
-            1,
+            [chunk.metadata.get("source") for chunk in chunk_manager.chunks
+             if chunk.chunk_type == ChunkType.REMINDER],
+            ["time-context", "tool-list-changes"],
         )
-        self.assertEqual(
-            sum(
-                chunk.chunk_type == ChunkType.REMINDER
-                and chunk.metadata.get("source") == "tool-list"
-                for chunk in chunk_manager.chunks
-            ),
-            2,
-        )
+        self.assertEqual(chunk_manager.tools_schema, current_tools)
 
 
 if __name__ == "__main__":

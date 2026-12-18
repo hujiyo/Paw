@@ -229,7 +229,7 @@ class CliHarnessE2ETests(unittest.TestCase):
         first_reminders = [message for message in first_messages if is_reminder(message)]
         self.assertEqual(
             [message["content"].splitlines()[1] for message in first_reminders],
-            ["time-context", "tool-list"],
+            ["time-context"],
         )
         prompts = user_prompts(first_messages)
         self.assertEqual(prompts[-1], {"role": "user", "content": "first question"})
@@ -263,7 +263,7 @@ class CliHarnessE2ETests(unittest.TestCase):
         ]
         self.assertEqual(
             [chunk["metadata"]["source"] for chunk in reminder_chunks],
-            ["time-context", "tool-list"],
+            ["time-context"],
         )
         self.assertNotIn(
             "当前时间:",
