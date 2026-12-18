@@ -372,6 +372,41 @@ class CliHarnessE2ETests(unittest.TestCase):
             self.assertIn("还没有保存的会话", out)
         self.assertEqual(store.list_sessions(), [])
 
+    def test_resume_command_loads_saved_session_instead_of_load(self):
+        with FakeLLMServer([{"content": "first reply"}]) as first_server:
+            proc, out, err = self.run_cli(first_server, "first question\n/exit\n")
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+        store = self.session_store()
+        session_id = store.list_sessions()[0]["session_id"]
+
+        with FakeLLMServer([
+            {"content": "fresh reply"},
+            {"content": "resumed reply"},
+        ]) as server:
+            proc, out, err = self.run_cli(
+                server,
+                f"/resume\n/load {session_id}\nsecond question\n"
+                f"/resume {session_id}\nthird question\n/exit\n",
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("用法: /resume <会话ID或唯一前缀>", out)
+            self.assertIn(f"[会话] 已加载 {session_id}", out)
+            chats = [r for r in server.requests if "tools" in r["body"]]
+            self.assertEqual(len(chats), 2)
+            fresh = str(chats[0]["body"]["messages"])
+            self.assertIn("second question", fresh)
+            self.assertNotIn("first question", fresh)
+            self.assertNotIn("first reply", fresh)
+            resumed = str(chats[1]["body"]["messages"])
+            self.assertIn("third question", resumed)
+            self.assertIn("first question", resumed)
+            self.assertIn("first reply", resumed)
+            self.assertNotIn("second question", resumed)
+            self.assertNotIn("fresh reply", resumed)
+
+        self.assertEqual(len(store.list_sessions()), 2)
+        self.assertEqual(store.load(session_id).turn_count, 2)
+
     def test_config_modes_replace_or_extend_default_persona(self):
         modes = {
             "coding": {

@@ -1635,10 +1635,10 @@ class Paw:
                     self._show_sessions()
                     continue
 
-                if user_input.startswith('/load'):
+                if user_input.startswith('/resume'):
                     parts = user_input.split(maxsplit=1)
                     if len(parts) == 1:
-                        self.ui.print_dim("用法: /load <会话ID或唯一前缀>（输入 /sessions 查看）")
+                        self.ui.print_dim("用法: /resume <会话ID或唯一前缀>（输入 /sessions 查看）")
                         continue
                     resolved = self._resolve_session_id(parts[1].strip())
                     if resolved:
