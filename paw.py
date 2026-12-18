@@ -294,7 +294,7 @@ class Paw:
                 plan = payload["plan"]
         self.tools._todo_plan = plan
 
-    def _load_session(self, session_id: str) -> bool:
+    def _load_session(self, session_id: str, *, save_current: bool = True) -> bool:
         record = self.session_store.load(session_id)
         if record is None:
             self.ui.print_error(f"[会话] 不存在: {session_id}")
@@ -325,7 +325,8 @@ class Paw:
         else:
             mode = self.mode_registry.normalize_name(raw_mode)
 
-        self._persist_session()
+        if save_current:
+            self._persist_session()
         self.tools.reset_session_state()
 
         self.chunk_manager = restored
@@ -373,6 +374,95 @@ class Paw:
         )
         self.ui.print_dim(f"[会话] 已加载 {record.session_id}: {record.title}")
         return True
+
+    @staticmethod
+    def _fork_preview(content: str, max_length: int = 30) -> str:
+        preview = " ".join(content.split())
+        if len(preview) > max_length:
+            preview = preview[:max_length - 3] + "..."
+        return preview
+
+    def _handle_fork(self) -> None:
+        """按用户轮次选择前缀，创建并切换到独立的新会话。"""
+        user_messages = [
+            (index, chunk)
+            for index, chunk in enumerate(self.chunk_manager.chunks)
+            if chunk.chunk_type == ChunkType.USER and chunk.content.strip()
+        ]
+        if not user_messages:
+            self.ui.print_dim("[分叉] 当前会话还没有可保留的对话")
+            return
+
+        total_turns = len(user_messages)
+        self.ui.print_dim(
+            f"[分叉] 当前会话共 {total_turns} 轮；选择新会话要保留的范围"
+            "（原会话保持不变）:"
+        )
+        for kept in range(1, total_turns + 1):
+            if kept == total_turns:
+                self.ui.print_dim(
+                    f"  {kept}. 保留全部 {total_turns} 轮（复制到当前末尾）"
+                )
+                continue
+            next_preview = self._fork_preview(user_messages[kept][1].content)
+            self.ui.print_dim(
+                f"  {kept}. 保留前 {kept} 轮，之后从“{next_preview}”重新开始"
+            )
+
+        choice = self.ui.get_input(
+            f"选择保留轮数 (1-{total_turns}，回车取消): "
+        )
+        if not choice:
+            self.ui.print_dim("[分叉] 已取消")
+            return
+        try:
+            kept_turns = int(choice)
+        except ValueError:
+            self.ui.print_error(f"[分叉] 无效的轮数: {choice}")
+            return
+        if not 1 <= kept_turns <= total_turns:
+            self.ui.print_error(f"[分叉] 无效的轮数: {choice}")
+            return
+
+        cut_index = (
+            user_messages[kept_turns][0]
+            if kept_turns < total_turns
+            else len(self.chunk_manager.chunks)
+        )
+        source_meta = self._persist_session()
+        if source_meta is None:
+            self.ui.print_error("[分叉] 当前会话保存失败，未创建新会话")
+            return
+        source_id = source_meta["session_id"]
+        prefix = self.chunk_manager.to_json()[:cut_index]
+        try:
+            forked = self.session_store.save(
+                prefix,
+                title=source_meta["title"],
+                is_manual_title=source_meta["is_manual_title"],
+                workspace_dir=source_meta["workspace_dir"],
+                model=source_meta["model"],
+                mode=source_meta["mode"],
+                effort=source_meta["effort"],
+            )
+        except Exception as e:
+            self.ui.print_error(f"[分叉] 创建新会话失败: {e}")
+            return
+
+        if not self._load_session(forked["session_id"], save_current=False):
+            self.ui.print_error(
+                f"[分叉] 新会话已创建，但无法切换: {forked['session_id']}"
+            )
+            return
+        kept_scope = (
+            f"全部 {total_turns} 轮"
+            if kept_turns == total_turns
+            else f"前 {kept_turns} 轮"
+        )
+        self.ui.print_dim(
+            f"[分叉] 已创建并切换到新会话 {forked['session_id']}"
+            f"（保留{kept_scope}；原会话 {source_id} 保持不变）"
+        )
 
     def _has_conversation_messages(self) -> bool:
         """当前会话是否已有系统提示词之外的语块。"""
@@ -1447,6 +1537,14 @@ class Paw:
                         self.model,
                     )
                     self.ui.print_dim(f"[会话] 已开始新会话 {self.current_session_id}")
+                    continue
+
+                if user_input == '/fork':
+                    self._handle_fork()
+                    continue
+
+                if user_input.startswith('/fork '):
+                    self.ui.print_dim("用法: /fork")
                     continue
 
                 if user_input == '/help':

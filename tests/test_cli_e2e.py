@@ -616,6 +616,226 @@ class CliHarnessE2ETests(unittest.TestCase):
         self.assertEqual(len(store.list_sessions()), 2)
         self.assertEqual(store.load(session_id).turn_count, 2)
 
+    def test_fork_creates_new_session_from_selected_turn_boundary(self):
+        with FakeLLMServer([
+            {"content": "first reply"},
+            {"content": "second reply"},
+        ]) as first_server:
+            proc, out, err = self.run_cli(
+                first_server,
+                "first question\nsecond question\n/exit\n",
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+
+        store = self.session_store()
+        source_id = store.list_sessions()[0]["session_id"]
+        source_before = store.load(source_id)
+        self.assertEqual(source_before.turn_count, 2)
+
+        with FakeLLMServer([{"content": "fork reply"}]) as server:
+            proc, out, err = self.run_cli(
+                server,
+                f"/resume {source_id}\n/fork\n1\nfork continuation\n/exit\n",
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("[分叉] 当前会话共 2 轮", out)
+            self.assertIn("1. 保留前 1 轮", out)
+            self.assertIn("2. 保留全部 2 轮", out)
+
+            chats = [r for r in server.requests if "tools" in r["body"]]
+            self.assertEqual(len(chats), 1)
+            messages = chats[0]["body"]["messages"]
+            text = str(messages)
+            self.assertIn("first question", text)
+            self.assertIn("first reply", text)
+            self.assertIn("fork continuation", text)
+            self.assertNotIn("second question", text)
+            self.assertNotIn("second reply", text)
+
+        metas = store.list_sessions()
+        self.assertEqual(len(metas), 2)
+        fork_id = next(
+            item["session_id"]
+            for item in metas
+            if item["session_id"] != source_id
+        )
+        source_after = store.load(source_id)
+        fork = store.load(fork_id)
+        self.assertEqual(source_after.chunks, source_before.chunks)
+        self.assertEqual(source_after.turn_count, 2)
+        self.assertEqual(fork.turn_count, 2)
+        self.assertEqual(fork.title, source_before.title)
+        user_indices = [
+            index
+            for index, chunk in enumerate(source_before.chunks)
+            if chunk["type"] == "user" and chunk["content"].strip()
+        ]
+        self.assertEqual(
+            fork.chunks[:user_indices[1]],
+            source_before.chunks[:user_indices[1]],
+        )
+        self.assertEqual(
+            fork.chunks[user_indices[1]]["content"],
+            "fork continuation",
+        )
+        self.assertIn("[分叉] 已创建并切换到新会话", out)
+        self.assertIn(f"新会话 {fork_id}", out)
+
+    def test_fork_full_session_copies_all_chunks_without_mutating_source(self):
+        with FakeLLMServer([
+            {"content": "first reply"},
+            {"content": "second reply"},
+        ]) as first_server:
+            proc, out, err = self.run_cli(
+                first_server,
+                "first question\nsecond question\n/exit\n",
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+
+        store = self.session_store()
+        source_id = store.list_sessions()[0]["session_id"]
+        source_before = store.load(source_id)
+        with FakeLLMServer([]) as server:
+            proc, out, err = self.run_cli(
+                server,
+                f"/resume {source_id}\n/fork\n2\n/exit\n",
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertEqual(server.requests, [])
+            self.assertIn("2. 保留全部 2 轮", out)
+
+        metas = store.list_sessions()
+        self.assertEqual(len(metas), 2)
+        fork_id = next(
+            item["session_id"]
+            for item in metas
+            if item["session_id"] != source_id
+        )
+        source_after = store.load(source_id)
+        fork = store.load(fork_id)
+        self.assertEqual(source_after.chunks, source_before.chunks)
+        self.assertEqual(fork.chunks, source_before.chunks)
+        self.assertEqual(fork.turn_count, source_before.turn_count)
+        self.assertEqual(fork.title, source_before.title)
+
+    def test_fork_cancel_and_invalid_choice_leave_current_session_unchanged(self):
+        with FakeLLMServer([]) as server:
+            proc, out, err = self.run_cli(server, "/fork\n/exit\n")
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("[分叉] 当前会话还没有可保留的对话", out)
+        store = self.session_store()
+        self.assertEqual(store.list_sessions(), [])
+
+        with FakeLLMServer([{"content": "only reply"}]) as first_server:
+            proc, out, err = self.run_cli(
+                first_server,
+                "only question\n/exit\n",
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+        source_id = store.list_sessions()[0]["session_id"]
+
+        with FakeLLMServer([]) as server:
+            proc, out, err = self.run_cli(
+                server,
+                f"/resume {source_id}\n/fork\n\n/fork\n0\n/fork\n2\n/exit\n",
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertEqual(server.requests, [])
+            self.assertIn("[分叉] 已取消", out)
+            self.assertEqual(out.count("无效的轮数"), 2)
+        self.assertEqual(len(store.list_sessions()), 1)
+
+    def test_fork_boundary_keeps_complete_tool_round(self):
+        (self.work / "note.txt").write_text("hello from fork note", encoding="utf-8")
+        with FakeLLMServer([
+            {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "call_fork_read",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": '{"file_path":"note.txt"}',
+                        },
+                    }
+                ]
+            },
+            {"content": "first final reply"},
+            {"content": "second reply"},
+        ]) as first_server:
+            proc, out, err = self.run_cli(
+                first_server,
+                "read note\nsecond question\n/exit\n",
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+
+        store = self.session_store()
+        source_id = store.list_sessions()[0]["session_id"]
+        with FakeLLMServer([{"content": "after fork reply"}]) as server:
+            proc, out, err = self.run_cli(
+                server,
+                f"/resume {source_id}\n/fork\n1\nafter fork question\n/exit\n",
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            chats = [r for r in server.requests if "tools" in r["body"]]
+            self.assertEqual(len(chats), 1)
+            messages = chats[0]["body"]["messages"]
+            tool_messages = [
+                message for message in messages if message.get("role") == "tool"
+            ]
+            self.assertEqual(len(tool_messages), 1)
+            self.assertIn("hello from fork note", str(tool_messages[0]["content"]))
+            self.assertTrue(
+                any(
+                    call.get("id") == "call_fork_read"
+                    for message in messages
+                    for call in message.get("tool_calls") or []
+                )
+            )
+            self.assertNotIn("second reply", str(messages))
+
+    def test_fork_preserves_compaction_boundary_from_source(self):
+        with FakeLLMServer([
+            {"content": "first reply"},
+            {"content": "summary for fork"},
+            {"content": "second reply"},
+        ]) as first_server:
+            proc, out, err = self.run_cli(
+                first_server,
+                "first question\n/compact\nsecond question\n/exit\n",
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+
+        store = self.session_store()
+        source_id = store.list_sessions()[0]["session_id"]
+        with FakeLLMServer([{"content": "after fork reply"}]) as server:
+            proc, out, err = self.run_cli(
+                server,
+                f"/resume {source_id}\n/fork\n1\nthird question\n/exit\n",
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            chats = [r for r in server.requests if "tools" in r["body"]]
+            self.assertEqual(len(chats), 1)
+            text = str(chats[0]["body"]["messages"])
+            self.assertIn("summary for fork", text)
+            self.assertIn("third question", text)
+            self.assertNotIn("first question", text)
+            self.assertNotIn("first reply", text)
+            self.assertNotIn("second question", text)
+            self.assertNotIn("second reply", text)
+
+        fork_id = next(
+            item["session_id"]
+            for item in store.list_sessions()
+            if item["session_id"] != source_id
+        )
+        fork = store.load(fork_id)
+        self.assertIn(
+            "compact_summary",
+            [chunk["type"] for chunk in fork.chunks],
+        )
+
     def test_config_modes_replace_or_extend_default_persona(self):
         modes = {
             "coding": {
