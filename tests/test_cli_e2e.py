@@ -49,7 +49,7 @@ def system_text(request) -> str:
 
 def make_config(
     server: FakeLLMServer, *, key_env="PAW_E2E_KEY", modes=None, effort=None,
-    show_reasoning=None,
+    show_reasoning=None, chunk_size=64000,
 ) -> dict:
     config = {
         "identity": {"name": "Paw", "username": "e2e", "honey": "tester"},
@@ -66,7 +66,7 @@ def make_config(
         "terminal": {"shell": "powershell", "encoding": "utf-8"},
         "tool_execution": {"timeout": 2.0},
         "web": {"search_engine": "duckduckgo", "max_results": 5, "page_size": 4096, "use_jina_reader": False},
-        "system": {"chunk_size": 64000},
+        "system": {"chunk_size": chunk_size},
     }
     if modes is not None:
         config["modes"] = modes
@@ -91,12 +91,13 @@ class CliHarnessE2ETests(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_cli(self, server, stdin, *, args=(), key="test-key-123",
-                key_env="PAW_E2E_KEY", modes=None, effort=None, show_reasoning=None):
+                key_env="PAW_E2E_KEY", modes=None, effort=None, show_reasoning=None,
+                chunk_size=64000):
         self.config_path.write_text(
             yaml.safe_dump(
                 make_config(
                     server, key_env=key_env, modes=modes, effort=effort,
-                    show_reasoning=show_reasoning,
+                    show_reasoning=show_reasoning, chunk_size=chunk_size,
                 ),
                 allow_unicode=True,
                 sort_keys=False,
@@ -1160,6 +1161,16 @@ class CliHarnessE2ETests(unittest.TestCase):
                 self.assertIn("compress_chunks", names)
                 self.assertIn("exit_branch", names)
                 self.assertNotIn("read_file", names)
+
+    def test_context_budget_uses_configured_chunk_size(self):
+        with FakeLLMServer([]) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "/context\n/exit\n",
+                chunk_size=128000,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("/ 128k tokens", out)
 
 
 if __name__ == "__main__":

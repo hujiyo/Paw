@@ -134,7 +134,9 @@ class Paw:
         _mark("WebTools 初始化")
         
         # 上下文管理（使用语块系统，传入工具schema）
-        self.chunk_manager = ChunkManager(max_tokens=64000, tools_schema=TOOLS_SCHEMA)
+        system_config = config.get('system') or {}
+        context_size = int(system_config.get('chunk_size', 64000))
+        self.chunk_manager = ChunkManager(max_tokens=context_size, tools_schema=TOOLS_SCHEMA)
         _mark("ChunkManager 初始化")
         self.reminders = ReminderManager.create_default()
 

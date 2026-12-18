@@ -55,6 +55,10 @@ tool_execution:
 
 `temperature`、`max_tokens`、`extra_body` 都是请求默认值，`extra_body` 是原样并入请求体的厂商私有字段。服务端报告 usage 时，token 估算会按真实用量校准。
 
+### 上下文窗口
+
+`system.chunk_size` 设置主上下文的 token 预算，默认 `64000`，`/context` 的用量和剩余空间按它计算。它是本地的容量判断值，不会改变模型接口本身的上下文上限；设置得比模型实际窗口更大时，模型仍会按自己的上限截断或拒绝请求。
+
 ### 思考强度
 
 `api.effort` 定义 `/effort` 可切换的档位：

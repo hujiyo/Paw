@@ -45,7 +45,7 @@ web:
   use_jina_reader: true
 
 system:
-  chunk_size: 64000
+  chunk_size: 128000
 
 # 对话模式。不配置或留空时只有内置的 default（默认 Paw 角色）。
 # 每个自定义模式需要一个非空 prompt；replace_persona 默认 false，表示附加到
