@@ -1324,18 +1324,9 @@ class Paw:
                     self.ui.print_goodbye()
                     break
                 
-                # 空输入处理
+                # 空输入不产生用户消息，也不触发模型请求
                 if not user_input:
-                    # 检查是否有对话历史（通过chunk数量判断）
-                    user_chunks = [c for c in self.chunk_manager.chunks if c.chunk_type == ChunkType.USER]
-                    if len(user_chunks) == 0:  # 没有用户输入，是第一次空输入
-                        # 发送系统唤醒消息，让AI开始自主生活
-                        system_wake_msg = "[系统提示]: Paw闹铃启动... 请赶紧醒过来开始今天的生活。[系统提示]hujiyo状态：[离线]"
-                        self.ui.print_system(system_wake_msg)
-                        user_input = system_wake_msg
-                    else:
-                        # 有对话历史，添加继续标记
-                        user_input = "[系统提示:继续]"
+                    continue
                 
                 # 特殊命令
                 if user_input in ('/clear', '/new'):

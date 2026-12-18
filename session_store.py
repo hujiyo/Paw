@@ -7,8 +7,8 @@
 为 ~/.paw/sessions/sessions.sqlite3，与记忆库、paw.db 相互独立。
 
 约定：
-- 有效用户消息：类型为 user、内容非空，且不以 “[系统” 开头的语块。
-  空会话、只有系统提示或系统注入消息的会话不算有内容的会话，
+- 有效用户消息：类型为 user、内容非空的语块。
+  空会话、只有系统提示或内部语块的会话不算有内容的会话，
   save() 默认抛出 EmptySessionError，不会自动落库。
 - message_count 是 payload 中的语块总数；turn_count 是有效用户消息数。
 - 时间戳统一保存为 ISO 8601 字符串（微秒精度）。
@@ -29,7 +29,6 @@ from typing import Any, Dict, Iterator, List, Optional, Union
 
 DEFAULT_TITLE = "新对话"
 TITLE_MAX_LENGTH = 30
-SYSTEM_USER_PREFIX = "[系统"
 DEFAULT_MODE = "default"
 _UNSET = object()
 
@@ -100,8 +99,7 @@ def _is_valid_user_message(item: Dict[str, Any]) -> bool:
     content = item.get("content")
     if not isinstance(content, str):
         return False
-    text = content.strip()
-    return bool(text) and not text.startswith(SYSTEM_USER_PREFIX)
+    return bool(content.strip())
 
 
 def has_valid_user_message(chunks: Any) -> bool:

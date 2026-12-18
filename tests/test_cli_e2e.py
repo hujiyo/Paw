@@ -1172,6 +1172,38 @@ class CliHarnessE2ETests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
             self.assertIn("/ 128k tokens", out)
 
+    def test_empty_input_is_ignored(self):
+        turns = [
+            {"content": "first answer"},
+            {"content": "second answer"},
+        ]
+        with FakeLLMServer(turns) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "\n   \nfirst question\n\n \nsecond question\n\n/exit\n",
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertEqual(len(server.requests), 2)
+            self.assertEqual(
+                user_prompts(server.requests[0]["body"]["messages"]),
+                [{"role": "user", "content": "first question"}],
+            )
+            self.assertEqual(
+                user_prompts(server.requests[1]["body"]["messages"]),
+                [
+                    {"role": "user", "content": "first question"},
+                    {"role": "user", "content": "second question"},
+                ],
+            )
+
+        sessions = self.session_store().list_sessions()
+        self.assertEqual(len(sessions), 1)
+        record = self.session_store().load(sessions[0]["session_id"])
+        user_contents = [
+            chunk["content"] for chunk in record.chunks if chunk["type"] == "user"
+        ]
+        self.assertEqual(user_contents, ["first question", "second question"])
+
     def test_retry_prompt_and_recovery(self):
         turns = [
             {"status": 500, "content": "temporary outage"},

@@ -222,11 +222,11 @@ class SessionStoreTestCase(unittest.TestCase):
         system_only.add_system_prompt("系统提示词不能当标题")
         thought_only = ChunkManager()
         thought_only.add_thought("内部思考不能当标题")
-        wake_only = ChunkManager()
-        wake_only.add_user_input("[系统提示]: Paw闹铃启动...")
-        wake_only.add_assistant_response("早上好")
+        blank_user = ChunkManager()
+        blank_user.add_user_input("  \n ")
+        blank_user.add_assistant_response("没有实际内容的回复")
 
-        for manager in (empty, system_only, thought_only, wake_only):
+        for manager in (empty, system_only, thought_only, blank_user):
             with self.subTest(manager=manager):
                 with self.assertRaises(EmptySessionError):
                     self.store.save(manager)
@@ -235,7 +235,7 @@ class SessionStoreTestCase(unittest.TestCase):
         self.assertFalse(has_valid_user_message(empty))
         self.assertFalse(has_valid_user_message(system_only))
         self.assertEqual(make_auto_title(system_only), DEFAULT_TITLE)
-        self.assertEqual(make_auto_title(wake_only), DEFAULT_TITLE)
+        self.assertEqual(make_auto_title(blank_user), DEFAULT_TITLE)
         self.assertTrue(has_valid_user_message(make_manager()))
 
         # 显式 allow_empty=True 才写入；标题仍不能取自系统消息
@@ -248,11 +248,10 @@ class SessionStoreTestCase(unittest.TestCase):
 
     # ---------- 标题 ----------
 
-    def test_title_uses_first_valid_user_message_and_skips_system_messages(self):
+    def test_title_uses_first_valid_user_message(self):
         manager = ChunkManager()
         manager.add_system_prompt("系统提示词不应成为标题")
-        manager.add_user_input("[系统提示]: 自动唤醒")
-        manager.add_assistant_response("被唤醒后的回复")
+        manager.add_user_input("  \n ")
         manager.add_user_input("  第一行真实问题\n\n   第二行   带空格  ")
         manager.add_user_input("第二条用户消息也不应成为标题")
         manager.add_assistant_response("回答")
