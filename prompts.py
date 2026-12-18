@@ -209,7 +209,7 @@ class UIPrompts:
     def get_command_help() -> str:
         """命令帮助"""
         return (
-            "Commands: /help /status /clear /new /sessions /resume /delete-session /rename "
+            "Commands: /help /status /clear /new /resume /delete-session /rename "
             "/mode /model /effort /chunks /messages /retry /edit "
             "/compact /context /context auto-edit /context stats /exit"
         )

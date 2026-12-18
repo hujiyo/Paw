@@ -158,7 +158,7 @@ class CliHarnessE2ETests(unittest.TestCase):
         ]
         with FakeLLMServer(turns) as server:
             proc, out, err = self.run_cli(
-                server, "请读一下 note.txt\n/sessions\n/exit\n", show_reasoning=True
+                server, "请读一下 note.txt\n/resume\n/exit\n", show_reasoning=True
             )
 
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
@@ -541,7 +541,7 @@ class CliHarnessE2ETests(unittest.TestCase):
         with FakeLLMServer(turns) as second_server:
             proc, out, err = self.run_cli(
                 second_server,
-                "/rename 重命名会话\nsecond question\n/mode default\n/mode\n/status\n/sessions\n/exit\n",
+                "/rename 重命名会话\nsecond question\n/mode default\n/mode\n/status\n/resume\n/exit\n",
                 args=("--resume",),
                 modes=modes,
             )
@@ -570,7 +570,7 @@ class CliHarnessE2ETests(unittest.TestCase):
         with FakeLLMServer([]) as third_server:
             proc, out, err = self.run_cli(
                 third_server,
-                f"/delete-session {session_id}\n/sessions\n/exit\n",
+                f"/delete-session {session_id}\n/resume\n/exit\n",
                 args=("--resume",),
                 modes=modes,
             )
@@ -592,11 +592,13 @@ class CliHarnessE2ETests(unittest.TestCase):
         ]) as server:
             proc, out, err = self.run_cli(
                 server,
-                f"/resume\n/load {session_id}\nsecond question\n"
+                f"/resume\n/delete-session\n/load {session_id}\nsecond question\n"
                 f"/resume {session_id}\nthird question\n/exit\n",
             )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
-            self.assertIn("用法: /resume <会话ID或唯一前缀>", out)
+            self.assertEqual(
+                out.count("[会话] 已保存的会话（* 为当前会话）:"), 2
+            )
             self.assertIn(f"[会话] 已加载 {session_id}", out)
             chats = [r for r in server.requests if "tools" in r["body"]]
             self.assertEqual(len(chats), 2)
@@ -1013,7 +1015,7 @@ class CliHarnessE2ETests(unittest.TestCase):
         with FakeLLMServer(turns) as server:
             proc, out, err = self.run_cli(
                 server,
-                "first question\n/retry\n/retry 0\n/new\n/sessions\n/exit\n",
+                "first question\n/retry\n/retry 0\n/new\n/resume\n/exit\n",
             )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
             self.assertIn("first answer", out)

@@ -1525,40 +1525,36 @@ class Paw:
                     self._handle_effort_command(user_input)
                     continue
 
-                if user_input == '/sessions':
-                    self._show_sessions()
+                session_parts = user_input.split(maxsplit=1)
+                if session_parts[0] == '/resume':
+                    if len(session_parts) == 1:
+                        self._show_sessions()
+                    else:
+                        resolved = self._resolve_session_id(session_parts[1].strip())
+                        if resolved:
+                            self._load_session(resolved)
                     continue
 
-                if user_input.startswith('/resume'):
-                    parts = user_input.split(maxsplit=1)
-                    if len(parts) == 1:
-                        self.ui.print_dim("用法: /resume <会话ID或唯一前缀>（输入 /sessions 查看）")
-                        continue
-                    resolved = self._resolve_session_id(parts[1].strip())
-                    if resolved:
-                        self._load_session(resolved)
-                    continue
-
-                if user_input.startswith('/delete-session'):
-                    parts = user_input.split(maxsplit=1)
-                    if len(parts) == 1:
-                        self.ui.print_dim("用法: /delete-session <会话ID或唯一前缀>")
-                        continue
-                    resolved = self._resolve_session_id(parts[1].strip())
-                    if not resolved:
-                        continue
-                    was_current = resolved == self.current_session_id
-                    deleted = self.session_store.delete(resolved)
-                    if not deleted:
-                        self.ui.print_error(f"[会话] 删除失败或不存在: {resolved}")
-                        continue
-                    self.ui.print_dim(f"[会话] 已删除 {resolved}")
-                    if was_current:
-                        self._start_new_session(save_current=False)
-                        self.ui.refresh_conversation_history(
-                            self.chunk_manager.chunks,
-                            self.model,
-                        )
+                if session_parts[0] == '/delete-session':
+                    if len(session_parts) == 1:
+                        self._show_sessions()
+                    else:
+                        resolved = self._resolve_session_id(session_parts[1].strip())
+                        if resolved:
+                            was_current = resolved == self.current_session_id
+                            deleted = self.session_store.delete(resolved)
+                            if not deleted:
+                                self.ui.print_error(
+                                    f"[会话] 删除失败或不存在: {resolved}"
+                                )
+                            else:
+                                self.ui.print_dim(f"[会话] 已删除 {resolved}")
+                                if was_current:
+                                    self._start_new_session(save_current=False)
+                                    self.ui.refresh_conversation_history(
+                                        self.chunk_manager.chunks,
+                                        self.model,
+                                    )
                     continue
 
                 if user_input.startswith('/rename'):
