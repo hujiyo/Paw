@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 import tempfile
 import unittest
+import re
 from pathlib import Path
+from unittest.mock import patch
 
 import tool_definitions as td
 from tools import BaseTools
@@ -150,7 +152,8 @@ class FileToolTests(unittest.TestCase):
         self.assertIn("Results truncated", capped)
         self.assertIn("showing first 100", capped)
 
-    def test_grep_regex_include_case_binary_and_cap(self):
+    def test_grep_groups_matches_and_respects_ripgrep_ignores(self):
+        (self.root / ".git").mkdir()
         (self.root / "src" / "sub").mkdir(parents=True)
         (self.root / "src" / "a.py").write_text(
             "def Foo():\n    return foo123\n", encoding="utf-8"
@@ -162,39 +165,87 @@ class FileToolTests(unittest.TestCase):
             "const value = 'foo123';\n", encoding="utf-8"
         )
         (self.root / "binary.dat").write_bytes(b"foo\x00foo")
+        (self.root / ".gitignore").write_text(
+            "ignored.txt\nignored_dir/\n", encoding="utf-8"
+        )
+        (self.root / "ignored.txt").write_text("foo ignored\n", encoding="utf-8")
+        (self.root / "ignored_dir").mkdir()
+        (self.root / "ignored_dir" / "x.py").write_text("foo ignored\n", encoding="utf-8")
+        (self.root / ".hidden.txt").write_text("foo hidden\n", encoding="utf-8")
 
-        case_sensitive = self.tools.grep("Foo", case_sensitive=True)
+        exact = self.tools.grep("Foo")
         self.assertEqual(
-            case_sensitive.splitlines(),
-            ["src/a.py:1: def Foo():"],
+            exact,
+            "Found 1 match\n\nsrc/a.py\nLine 1: def Foo():",
         )
 
-        filtered = self.tools.grep(r"foo\d+", path="src", include=["*.py"])
+        filtered = self.tools.grep(r"foo\d+", path="src", include="*.py")
+        self.assertTrue(filtered.startswith("Found 2 matches\n\n"))
+        self.assertIn("src/a.py\nLine 2:     return foo123", filtered)
+        self.assertIn("src/sub/b.py\nLine 1: print('foo456')", filtered)
+        self.assertNotIn("c.ts", filtered)
+
+        all_matches = self.tools.grep("foo")
+        for skipped in (
+            "binary.dat",
+            "ignored.txt",
+            "ignored_dir",
+            ".hidden.txt",
+        ):
+            self.assertNotIn(skipped, all_matches)
+
         self.assertEqual(
-            filtered.splitlines(),
-            [
-                "src/a.py:2:     return foo123",
-                "src/sub/b.py:1: print('foo456')",
-            ],
+            self.tools.grep("does-not-exist"),
+            "No matches found",
         )
 
-        insensitive = self.tools.grep("FOO", include=["*.py"], case_sensitive=False)
-        self.assertEqual(len(insensitive.splitlines()), 3)
+    def test_grep_validates_include_and_uses_ripgrep_regex(self):
+        (self.root / "sample.py").write_text("foo\n", encoding="utf-8")
+        for include in ("!*.py", "*.py,*.txt", "   "):
+            result = self.tools.grep("foo", include=include)
+            self.assertTrue(result.startswith("Error:"), result)
+            self.assertIn("include", result)
 
-        no_match = self.tools.grep("does-not-exist")
-        self.assertIn("No matches found", no_match)
+        listed = self.tools.grep("foo", include=["*.py"])
+        self.assertTrue(listed.startswith("Error:"))
+        self.assertIn("single glob string", listed)
 
         invalid = self.tools.grep("(")
         self.assertTrue(invalid.startswith("Error:"))
-        self.assertIn("Invalid regular expression", invalid)
+        self.assertIn("rejected by ripgrep", invalid)
+
+    def test_grep_reports_missing_ripgrep(self):
+        with patch("tools._ripgrep_executable", return_value=None):
+            result = self.tools.grep("foo")
+        self.assertTrue(result.startswith("Error:"))
+        self.assertIn("ripgrep executable not found", result)
+
+    def test_grep_truncates_long_lines_and_spills_complete_results(self):
+        (self.root / "long.txt").write_text(
+            "hit " + "x" * 2500 + "\n", encoding="utf-8"
+        )
+        previewed = self.tools.grep("^hit", path="long.txt")
+        self.assertIn("(line truncated)", previewed)
+        self.assertNotIn("x" * 2100, previewed)
 
         (self.root / "many.log").write_text(
-            "\n".join(f"hit {index}" for index in range(105)),
+            "\n".join(f"hit {index}" for index in range(260)),
             encoding="utf-8",
         )
         capped = self.tools.grep("^hit", path="many.log")
-        self.assertIn("Results truncated", capped)
-        self.assertIn("showing first 100", capped)
+        self.assertTrue(capped.startswith("Found 250 of 260 matches\n\n"))
+        self.assertIn("Line 250: hit 249", capped)
+        self.assertNotIn("Line 251: hit 250", capped)
+        spill = re.search(
+            r"Full grep result stored at: (\S+\.txt)\.",
+            capped,
+        )
+        self.assertIsNotNone(spill, capped)
+        spill_path = spill.group(1)
+        self.assertTrue(spill_path.startswith(".paw/spill/grep-"))
+        full = (self.root / spill_path).read_text(encoding="utf-8")
+        self.assertIn("Found 260 matches", full)
+        self.assertIn("Line 260: hit 259", full)
 
     def test_paths_outside_workspace_are_rejected(self):
         outside = self.root.parent / "outside.txt"
@@ -235,6 +286,9 @@ class FileToolTests(unittest.TestCase):
         self.assertIn("line-number prefix", functions["edit_file"]["description"])
         self.assertIn("exactly once", functions["edit_file"]["description"])
         self.assertIn("regular expression", functions["grep"]["description"])
+        grep_properties = functions["grep"]["parameters"]["properties"]
+        self.assertEqual(set(grep_properties), {"pattern", "path", "include"})
+        self.assertEqual(grep_properties["include"]["type"], "string")
         self.assertFalse(hasattr(self.tools, "_file_snapshots"))
 
 

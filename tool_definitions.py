@@ -132,27 +132,21 @@ SCHEMA_GREP = {
     "type": "function",
     "function": {
         "name": "grep",
-        "description": "Search file contents using a regular expression.",
+        "description": "Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. Returns up to 250 matches; a larger result reports where the complete match list was saved.",
         "parameters": {
             "type": "object",
             "properties": {
                 "pattern": {
                     "type": "string",
-                    "description": "Regular expression to search for on each line."
+                    "description": "Regular expression to search for (ripgrep syntax)."
                 },
                 "path": {
                     "type": "string",
-                    "description": "File or directory to search, relative to the workspace or absolute inside it. Defaults to the workspace root."
+                    "description": "File or directory to search. Defaults to the session workspace; a relative path resolves against it."
                 },
                 "include": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Glob patterns to filter files, such as [\"*.py\"] or [\"src/**/*.ts\"]."
-                },
-                "case_sensitive": {
-                    "type": "boolean",
-                    "description": "Match case when true (default). Set false for case-insensitive search.",
-                    "default": True
+                    "type": "string",
+                    "description": "One glob filter for which files to search (e.g. \"*.ts\", \"*.{js,jsx}\"). Not a list; negation is not supported."
                 }
             },
             "required": ["pattern"]

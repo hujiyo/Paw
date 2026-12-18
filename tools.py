@@ -7,8 +7,9 @@ import subprocess
 import shutil
 import yaml
 import glob as globlib
-import fnmatch
 import re
+import hashlib
+import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 import time
@@ -27,8 +28,26 @@ _SKILL_SCRIPT_INTERPRETERS = {
 _READ_MAX_LINES = 2000
 _READ_MAX_CHARS = 80_000
 _GLOB_MAX_RESULTS = 100
-_GREP_MAX_MATCHES = 100
-_GREP_MAX_LINE_CHARS = 500
+_GREP_MAX_MATCHES = 250
+_GREP_MAX_LINE_BYTES = 2000
+_GREP_RAW_OUTPUT_MAX_BYTES = 20_000_000
+
+
+def _ripgrep_executable() -> Optional[str]:
+    """优先使用随 Python 环境安装的 rg，其次使用 PATH 中的 rg。"""
+    if sys.executable:
+        sibling = Path(sys.executable).parent / ("rg.exe" if os.name == "nt" else "rg")
+        if sibling.is_file() and (os.name == "nt" or os.access(sibling, os.X_OK)):
+            return str(sibling)
+    return shutil.which("rg")
+
+
+def _preview_grep_line(line: str) -> str:
+    raw = line.encode("utf-8")
+    if len(raw) <= _GREP_MAX_LINE_BYTES:
+        return line
+    kept = raw[:_GREP_MAX_LINE_BYTES].decode("utf-8", errors="ignore")
+    return kept + " (line truncated)"
 
 
 def _normalize_newlines(text: str) -> str:
@@ -97,6 +116,9 @@ class BaseTools:
         self._sandbox_dir.mkdir(parents=True, exist_ok=True)
         
         self.script_timeout = 30  # 默认脚本执行超时时间（秒）
+        self.tool_timeout = float(
+            ((config or {}).get("tool_execution") or {}).get("timeout", 30.0)
+        )
         
         # 创建终端会话管理器，传递终端配置
         terminal_config = config.get('terminal', {}) if config else {}
@@ -400,107 +422,218 @@ class BaseTools:
             "working_directory": str(self.sandbox_dir),
         }
 
-    @staticmethod
-    def _include_matches(relative_path: str, include: Optional[List[str]]) -> bool:
-        if not include:
-            return True
-        name = Path(relative_path).name
-        for pattern in include:
-            if "/" in pattern or "\\" in pattern:
-                normalized = pattern.replace("\\", "/")
-                if fnmatch.fnmatch(relative_path, normalized):
-                    return True
-                try:
-                    from pathlib import PurePosixPath
+    def _grep_display_path(self, raw_path: str) -> str:
+        try:
+            resolved = Path(raw_path)
+            if not resolved.is_absolute():
+                resolved = self.sandbox_dir / resolved
+            return resolved.resolve().relative_to(self.sandbox_dir).as_posix()
+        except (OSError, ValueError):
+            return Path(raw_path).as_posix()
 
-                    if PurePosixPath(relative_path).match(normalized):
-                        return True
-                except ValueError:
-                    pass
-            elif fnmatch.fnmatch(name, pattern):
-                return True
-        return False
+    @staticmethod
+    def _format_grep_matches(matches: List[Tuple[str, int, str]]) -> str:
+        groups = {}
+        for display_path, line_number, line in matches:
+            groups.setdefault(display_path, []).append((line_number, line))
+        sections = []
+        for display_path, entries in groups.items():
+            lines = "\n".join(
+                f"Line {line_number}: {line}" for line_number, line in entries
+            )
+            sections.append(f"{display_path}\n{lines}")
+        return "\n\n".join(sections)
+
+    def _save_grep_spill(self, content: str) -> Optional[str]:
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+        target = self.sandbox_dir / ".paw" / "spill" / f"grep-{digest}.txt"
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        except OSError:
+            return None
+        return target.relative_to(self.sandbox_dir).as_posix()
 
     def grep(
         self,
         pattern: str,
-        path: str = ".",
-        include: Optional[List[str]] = None,
-        case_sensitive: bool = True,
+        path: Optional[str] = None,
+        include: Optional[str] = None,
     ) -> str:
-        """在工作区文件中按正则表达式搜索内容。"""
-        if not isinstance(pattern, str) or not pattern:
+        """用 ripgrep 搜索内容，按文件分组返回匹配行。"""
+        if not isinstance(pattern, str) or pattern == "":
             return "Error: pattern must be a non-empty string"
-        if include is not None:
-            if isinstance(include, str):
-                include = [include]
-            if not isinstance(include, list) or not all(isinstance(item, str) for item in include):
-                return "Error: include must be an array of glob strings"
-        try:
-            flags = 0 if case_sensitive else re.IGNORECASE
-            regex = re.compile(pattern, flags)
-        except re.error as exc:
-            return f"Error: Invalid regular expression: {exc}"
-        try:
-            target = self._resolve_path(path or ".")
-        except ValueError as exc:
-            return f"Error: {exc}"
-        if not target.exists():
-            return f"Error: Search path does not exist: {path}"
-
-        files = []
-        if target.is_file():
-            files = [target]
-        elif target.is_dir():
-            for root, dirs, names in os.walk(target):
-                dirs[:] = sorted(directory for directory in dirs if directory != ".git")
-                for name in sorted(names):
-                    files.append(Path(root) / name)
+        if path is not None:
+            if not isinstance(path, str) or not path.strip():
+                return "Error: path must be a non-empty string when given"
+            try:
+                target = self._resolve_path(path)
+            except ValueError as exc:
+                return f"Error: {exc}"
+            if not target.exists():
+                return f"Error: Search path does not exist: {path}"
+            relative_target = target.relative_to(self.sandbox_dir).as_posix()
         else:
-            return f"Error: Search path is not a file or directory: {path}"
+            relative_target = None
 
-        matches = []
-        truncated = False
-        for file_path in files:
-            if not file_path.is_file():
+        if include == "":
+            include = None
+        if include is not None:
+            if not isinstance(include, str):
+                return "Error: include must be a single glob string"
+            if not include.strip():
+                return "Error: include must be a non-empty glob when given"
+            if include.startswith("!"):
+                return (
+                    "Error: include must be a positive glob filter; "
+                    "negated patterns are not supported"
+                )
+            brace_depth = 0
+            for char in include:
+                if char == "{":
+                    brace_depth += 1
+                elif char == "}":
+                    brace_depth = max(0, brace_depth - 1)
+                elif char == "," and brace_depth == 0:
+                    return (
+                        "Error: include must be one glob, not a comma-separated list; "
+                        "use {a,b} alternation instead"
+                    )
+
+        executable = _ripgrep_executable()
+        if executable is None:
+            return (
+                "Error: ripgrep executable not found; "
+                "install the project requirements (ripgrep-bin)"
+            )
+        command = [
+            executable,
+            "--no-config",
+            "--json",
+            f"--regexp={pattern}",
+        ]
+        if include is not None:
+            command.append(f"--glob={include}")
+        if relative_target is not None:
+            command.extend(["--", relative_target])
+
+        timeout = max(0.05, self.tool_timeout - 0.25)
+        try:
+            completed = subprocess.run(
+                command,
+                cwd=str(self.sandbox_dir),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=timeout,
+                check=False,
+            )
+        except FileNotFoundError:
+            return "Error: grep could not start its search command (ripgrep launch failed)"
+        except subprocess.TimeoutExpired:
+            return (
+                "Error: grep was aborted before completion (tool timeout); "
+                "narrow pattern, path, or include and retry"
+            )
+        except OSError as exc:
+            return f"Error: grep could not start its search command: {exc}"
+
+        raw = completed.stdout
+        if len(raw) > _GREP_RAW_OUTPUT_MAX_BYTES:
+            return (
+                "Error: grep produced too much raw output; "
+                "narrow pattern, path, or include and retry"
+            )
+        stderr = completed.stderr[-65536:].decode("utf-8", errors="replace").strip()
+        stdout = raw.decode("utf-8", errors="replace")
+        matches: List[Tuple[str, int, str]] = []
+        for record_line in stdout.splitlines():
+            if not record_line:
                 continue
             try:
-                resolved = file_path.resolve()
-                resolved.relative_to(self.sandbox_dir)
-            except (OSError, ValueError):
+                record = json.loads(record_line)
+            except json.JSONDecodeError:
+                return "Error: grep received malformed ripgrep --json output (a line is not JSON)"
+            if not isinstance(record, dict):
+                return "Error: grep received malformed ripgrep --json output (a record is not an object)"
+            if record.get("type") != "match":
                 continue
-            relative = resolved.relative_to(self.sandbox_dir).as_posix()
-            if not self._include_matches(relative, include):
-                continue
-            try:
-                raw = file_path.read_bytes()
-            except OSError:
-                continue
-            if b"\x00" in raw[:8192]:
-                continue
-            text = raw.decode("utf-8", errors="replace")
-            for line_number, line in enumerate(text.splitlines(), 1):
-                if not regex.search(line):
-                    continue
-                shown = line
-                if len(shown) > _GREP_MAX_LINE_CHARS:
-                    shown = shown[:_GREP_MAX_LINE_CHARS] + "…"
-                matches.append(f"{relative}:{line_number}: {shown}")
-                if len(matches) >= _GREP_MAX_MATCHES:
-                    truncated = True
-                    break
-            if truncated:
-                break
+            data = record.get("data")
+            if not isinstance(data, dict):
+                return "Error: grep received malformed ripgrep --json output (a match record has no data)"
+            path_value = data.get("path")
+            if not isinstance(path_value, dict) or not isinstance(path_value.get("text"), str):
+                return "Error: grep received malformed ripgrep --json output (a match record has no path text)"
+            line_number = data.get("line_number")
+            if not isinstance(line_number, int) or isinstance(line_number, bool):
+                return "Error: grep received malformed ripgrep --json output (a match record has no line number)"
+            lines_value = data.get("lines")
+            if not isinstance(lines_value, dict):
+                return "Error: grep received malformed ripgrep --json output (a match record has no line content)"
+            if isinstance(lines_value.get("text"), str):
+                line = re.sub(r"\r?\n$", "", lines_value["text"])
+            elif isinstance(lines_value.get("bytes"), str):
+                line = "(line is not valid UTF-8)"
+            else:
+                return "Error: grep received malformed ripgrep --json output (a match record has no line text or bytes)"
+            matches.append(
+                (
+                    self._grep_display_path(path_value["text"]),
+                    line_number,
+                    line,
+                )
+            )
+
+        code = completed.returncode
+        incomplete = None
+        if code not in (0, 1):
+            diagnostic = stderr
+            rejected = (
+                "regex parse error" in diagnostic.lower()
+                or "error parsing glob" in diagnostic.lower()
+            )
+            if code != 2 or not matches or rejected:
+                if rejected:
+                    return f"Error: grep pattern rejected by ripgrep: {diagnostic}"
+                detail = diagnostic or f"ripgrep exited with code {code}"
+                return f"Error: grep failed: {detail}"
+            incomplete = diagnostic
 
         if not matches:
-            return f"No matches found for pattern '{pattern}'."
-        result = "\n".join(matches)
-        if truncated:
-            result += (
-                f"\n[Results truncated: showing first {_GREP_MAX_MATCHES} matches. "
-                "Narrow the pattern, path, or include filters.]"
+            text = "No matches found"
+        else:
+            previewed = [
+                (display_path, line_number, _preview_grep_line(line))
+                for display_path, line_number, line in matches
+            ]
+            total = len(previewed)
+            retained = previewed[:_GREP_MAX_MATCHES]
+            noun = "match" if total == 1 else "matches"
+            full = f"Found {total} {noun}\n\n{self._format_grep_matches(previewed)}"
+            if total <= _GREP_MAX_MATCHES:
+                text = full
+            else:
+                body = self._format_grep_matches(retained)
+                text = f"Found {len(retained)} of {total} matches\n\n{body}"
+                spill = self._save_grep_spill(full)
+                if spill is not None:
+                    text += (
+                        f"\n\n(Full grep result stored at: {spill}. "
+                        "Use read_file on this path to see all matches.)"
+                    )
+                else:
+                    text += (
+                        "\n\n(The complete result could not be saved; "
+                        "narrow pattern, path, or include to see more.)"
+                    )
+        if incomplete is not None:
+            diagnostic = f"{incomplete}\n\n" if incomplete else ""
+            text += (
+                f"\n\n{diagnostic}"
+                "(Incomplete result: ripgrep reported an error for part of this search, "
+                "so some results are missing.)"
             )
-        return result
+        return text
 
     def update_plan(self, plan: list, explanation: str = None) -> dict:
         """Updates the task plan with a list of steps and their statuses.

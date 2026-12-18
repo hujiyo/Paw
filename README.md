@@ -8,7 +8,7 @@ Paw 是一个运行在终端里的本地 Agent harness：通过工具调用操�
 
 - Windows
 - 项目内 Python 环境：`myvenv\Scripts\python.exe`（Python 3.13）
-- 依赖见 `requirements.txt`
+- 依赖见 `requirements.txt`（包含随 Python 环境安装的 ripgrep-bin）
 
 ```powershell
 .\myvenv\Scripts\python.exe -m pip install -r requirements.txt
@@ -171,7 +171,7 @@ modes:
 - `create_file`：新建文件并自动创建父目录；路径已存在时失败，不覆盖已有文件或目录。
 - `edit_file`：在当前文件内容上做精确字符串替换；默认要求唯一匹配，也支持 `replace_all`。匹配失败或匹配不唯一时不写入。
 - `glob`：按标准 glob 模式查找文件和目录，支持 `**`；结果最多返回前 100 条并提示截断。
-- `grep`：按正则表达式搜索文件内容，可用 `include` 按 glob 过滤文件、用 `case_sensitive` 控制大小写；结果最多返回前 100 条并提示截断。
+- `grep`：用随项目环境安装的 ripgrep 搜索文件内容，可用 `path` 指定文件或目录、用单个 `include` glob 过滤文件（不支持否定或逗号分隔的列表）。沿用 ripgrep 默认的搜索规则：在 Git 仓库内遵守 `.gitignore`，跳过隐藏文件和被忽略文件；匹配行按文件分组并带行号返回，单行超过 2000 字节时截断。最多内联返回前 250 条匹配，超出部分写入工作区 `.paw/spill/grep-<哈希>.txt`，结果中会给出可继续读取的完整结果路径。
 
 文件工具只处理工作区内的路径。删除文件或目录交给终端命令。编辑会保留常见的 LF / CRLF 换行以及 UTF-8 BOM。
 
