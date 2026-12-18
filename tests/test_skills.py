@@ -7,15 +7,14 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
 
-import tools_schema
-from tool_definitions import (
+from tools.definitions import (
     MAIN_TOOL_NAMES,
     TOOLS_SCHEMA,
     get_tools_schema,
     register_all_tools,
 )
-from tool_registry import ToolRegistry
-from tools import BaseTools
+from tools.registry import ToolRegistry
+from tools.base import BaseTools
 
 
 class SkillTests(unittest.TestCase):
@@ -224,14 +223,14 @@ class SkillTests(unittest.TestCase):
             ("demo-skill", "notes.txt"),
             ("demo-skill", 123),
         ]
-        with mock.patch("tools.subprocess.run") as run_mock:
+        with mock.patch("tools.base.subprocess.run") as run_mock:
             for skill_name, script_name in cases:
                 with self.subTest(skill_name=skill_name, script_name=script_name):
                     result = self.tools.run_skill_script(skill_name, script_name)
                     self.assertTrue(result.startswith("Error:"), result)
             run_mock.assert_not_called()
 
-        with mock.patch("tools.subprocess.run") as run_mock:
+        with mock.patch("tools.base.subprocess.run") as run_mock:
             result = self.tools.run_skill_script(
                 "demo-skill", "helper.py", ["not", "a", "string"]
             )
@@ -247,7 +246,7 @@ class SkillTests(unittest.TestCase):
         except (OSError, NotImplementedError):
             self.skipTest("当前环境无法创建符号链接")
 
-        with mock.patch("tools.subprocess.run") as run_mock:
+        with mock.patch("tools.base.subprocess.run") as run_mock:
             result = self.tools.run_skill_script("demo-skill", "link.py")
         self.assertTrue(result.startswith("Error:"), result)
         self.assertIn("escapes", result)
@@ -288,7 +287,6 @@ class SkillTests(unittest.TestCase):
         static = [schema["function"]["name"] for schema in TOOLS_SCHEMA]
         self.assertEqual(len(dynamic), len(set(dynamic)))
         self.assertEqual(len(static), len(set(static)))
-        self.assertEqual(tools_schema.TOOLS_SCHEMA, TOOLS_SCHEMA)
 
         for name in ("load_skill", "run_skill_script"):
             config = ToolRegistry.get(name)

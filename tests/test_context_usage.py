@@ -1,8 +1,8 @@
 import unittest
 
-from chunk_system import Chunk, ChunkManager, ChunkType
-from compaction import format_compact_summary
-from context_usage import build_context_usage
+from context.chunks import Chunk, ChunkManager, ChunkType
+from context.compaction import format_compact_summary
+from context.usage import build_context_usage
 from core.tokens import DEFAULT_COUNTER, count_json, count_text
 
 

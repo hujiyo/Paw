@@ -1,8 +1,5 @@
 #!/usr/bin/env python
-"""
-提示词配置文件 - Prompts Configuration
-集中管理所有提示词，方便优化和调整
-"""
+"""系统提示词：固定运行层与默认 Paw 角色层。"""
 
 from typing import Dict, Any
 
@@ -190,70 +187,3 @@ f"""# 身份与角色 (IDENTITY AND ROLE)
 执行shell命令+python脚本+电脑是联网的 <=> 我与整个地球都是相连的，任何事情我都是能做到的
 "智能不是我拥有什么，而是我想用我目前拥有的一切去做什么"
 </declaration>"""
-
-
-class UIPrompts:
-    """用户界面相关的提示词"""
-    
-    @staticmethod
-    def get_startup_messages() -> Dict[str, str]:
-        """启动信息"""
-        return {
-            "banner": "Paw",
-            "version": "v1.0",
-            "goodbye": "\nBye!",
-            "interrupted": "\n\nInterrupted"
-        }
-    
-    @staticmethod
-    def get_command_help() -> str:
-        """命令帮助"""
-        return (
-            "Commands: /help /status /clear /new /fork /resume /delete-session /rename "
-            "/mode /model /effort /chunks /messages /retry /edit "
-            "/compact /context /context auto-edit /context stats /exit"
-        )
-    
-    @staticmethod
-    def get_status_messages() -> Dict[str, str]:
-        """状态消息"""
-        return {
-            "history_cleared": "History cleared",
-            "max_steps_reached": "\n达到最大步数限制",
-            "checking_models": "检测可用模型...",
-            "using_default_model": "使用默认模型",
-            "model_prompt": "Select model (number or Enter for first): ",
-            "invalid_number": "Invalid number",
-            "please_enter_number": "Please enter a number",
-            "using_first_model": "\nUsing first model"
-        }
-
-
-class ToolPrompts:
-    """工具相关的提示词"""
-    
-    @staticmethod
-    def get_tool_execution_prefix() -> str:
-        """工具执行前缀（emoji）"""
-        return "🔨"
-    
-    @staticmethod
-    def get_error_messages() -> Dict[str, str]:
-        """错误消息"""
-        return {
-            "unknown_tool": "错误：未知工具 {tool_name}",
-            "command_success": "成功：命令执行完成",
-            "unknown_error": "错误：操作失败（未知原因）",
-            "api_error": "错误：API调用失败[{status}] - {error}",
-            "connection_error": "错误：连接失败 - {error}",
-            "parameter_missing": "错误：缺少参数 {param}",
-            "parameter_invalid": "错误：参数 {param} 无效 - {reason}"
-        }
-
-
-# 导出所有提示词类
-__all__ = [
-    'SystemPrompts',
-    'UIPrompts',
-    'ToolPrompts'
-]

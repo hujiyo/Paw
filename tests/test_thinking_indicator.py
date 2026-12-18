@@ -3,7 +3,7 @@ import io
 import unittest
 from contextlib import redirect_stdout
 
-from ui import THINKING_FRAMES, ThinkingIndicator, UI, _format_thinking_duration
+from ui.console import THINKING_FRAMES, ThinkingIndicator, UI, _format_thinking_duration
 
 
 class _RecordingUI:

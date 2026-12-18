@@ -3,7 +3,7 @@ import copy
 import unittest
 
 from call import LLMResponse
-from compaction import (
+from context.compaction import (
     COMPACTION_INSTRUCTION,
     COMPACTION_SYSTEM_PROMPT,
     CompactionError,
@@ -12,8 +12,8 @@ from compaction import (
     group_conversation_by_user,
     summarize_conversation,
 )
-from chunk_system import ChunkManager, ChunkType
-from context_branch import ContextBranch
+from context.chunks import ChunkManager, ChunkType
+from context.context_branch import ContextBranch
 
 
 class CompactionRequestTests(unittest.TestCase):

@@ -9,9 +9,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import paw as paw_module
-from chunk_system import ChunkManager, ChunkType
+from context.chunks import ChunkManager, ChunkType
 from paw import Paw
-from reminders import (
+from context.reminders import (
     AgentsFileReminder,
     Reminder,
     ReminderError,

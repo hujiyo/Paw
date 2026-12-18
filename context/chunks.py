@@ -12,7 +12,7 @@ import copy
 import re
 from colorama import Fore, Style
 
-from compaction import format_compact_summary
+from .compaction import format_compact_summary
 
 
 class ChunkType(Enum):

@@ -3,7 +3,7 @@ import threading
 import time
 import unittest
 
-from tool_runtime import ToolTimeoutError, run_tool
+from tools.runtime import ToolTimeoutError, run_tool
 
 
 class ToolRuntimeTests(unittest.IsolatedAsyncioTestCase):

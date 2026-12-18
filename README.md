@@ -257,27 +257,38 @@ modes:
 
 ```
 paw.py                 终端入口、主循环、命令与会话接线
-ui.py                  终端界面、输出格式、推理内容和历史重绘
 call.py                兼容旧接口的模型调用门面
 core/providers/        Chat Completions、Responses、Anthropic Messages 协议适配
 core/llm.py            模型调用入口、参数组装与 usage 校准
 core/tokens.py         中英文 token 估算与校准
-config_utils.py        配置读取辅助（密钥来源解析）
-session_store.py       SQLite 会话仓库
-tool_runtime.py        工具异步执行与超时
-tools.py               文件、终端、Skill、Todo 等工具
-tool_definitions.py    工具 schema 与注册
-tool_registry.py       工具注册表
-terminal.py            终端会话管理、增量输出与中断
-chunk_system.py        语块、上下文导出与快照恢复
-reminders.py           请求前上下文提醒管理器与子提醒
-compaction.py          一次性上下文摘要请求与摘要消息包装
-mode_prompts.py        配置化对话模式注册表与校验
-prompts.py             固定运行层、默认 Paw 角色层与命令帮助
-web_tools.py           Web 搜索与网页阅读
-branch_executor.py     上下文自动/手动编辑
-context_branch.py      上下文编辑分支
-context_skills.md      上下文编辑技能说明
+config/                配置构建与校验
+  utils.py              密钥来源解析
+  modes.py              对话模式注册表
+  effort.py             思考强度档位配置
+context/               上下文生命周期
+  chunks.py             语块、上下文导出与快照恢复
+  compaction.py         一次性上下文摘要请求与摘要消息包装
+  usage.py              上下文 token 用量统计
+  reminders.py          请求前上下文提醒管理器与子提醒
+  branch_executor.py    上下文自动/手动编辑
+  context_branch.py     上下文编辑分支
+  context_skills.md     上下文编辑技能说明
+tools/                  工具定义、注册、运行时与实现
+  base.py               文件、终端、Skill、Todo 等工具
+  web.py                Web 搜索与网页阅读
+  terminal.py           终端会话管理、增量输出与中断
+  definitions.py        工具 schema 与注册
+  registry.py           工具注册表
+  runtime.py            工具异步执行与超时
+  errors.py             工具错误消息格式化
+session/               会话持久化
+  store.py              SQLite 会话仓库
+prompts/                提示词与终端文案
+  system.py             固定运行层与默认 Paw 角色层
+  ui.py                 启动信息、命令帮助与状态消息
+  tools.py              工具执行前缀与错误消息
+ui/                     终端界面
+  console.py            输出格式、推理内容、历史重绘与交互编辑
 tests/                 单元测试与回环模型服务集成测试
 ```
 

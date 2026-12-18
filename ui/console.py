@@ -886,7 +886,7 @@ class UI:
             chunks: ChunkManager 的 chunks 列表
             model: 当前模型名称（用于状态栏）
         """
-        from chunk_system import ChunkType
+        from context.chunks import ChunkType
         
         # 清屏并重建标题、状态栏和对话历史
         self.clear_screen()
@@ -1121,7 +1121,7 @@ class UI:
             real_index: 在 chunk_manager.chunks 中的真实索引
             new_content: 编辑后的新内容（仅 action='edit' 时有效）
         """
-        from chunk_system import ChunkType
+        from context.chunks import ChunkType
         
         # 类型标签映射
         type_labels = {

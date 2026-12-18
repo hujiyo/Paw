@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from chunk_system import Chunk, ChunkManager, ChunkType
+from .chunks import Chunk, ChunkManager, ChunkType
 
 
 TIME_CONTEXT_REFRESH_SECONDS = 600

@@ -5,8 +5,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from chunk_system import ChunkManager, ChunkType
-from reminders import (
+from context.chunks import ChunkManager, ChunkType
+from context.reminders import (
     TIME_CONTEXT_REFRESH_SECONDS,
     ReminderManager,
     TimeReminder,

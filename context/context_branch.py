@@ -37,7 +37,7 @@ from typing import List, Dict, Any, Optional, Callable, Tuple
 from pathlib import Path
 from enum import Enum
 
-from chunk_system import (
+from .chunks import (
     PROTECTED_CHUNK_TYPES,
     ChunkManager,
     ChunkType,
@@ -812,5 +812,5 @@ class ContextBranchManager:
             OpenAI格式的工具定义列表
         """
         # 导入放在方法内部避免循环导入
-        from tool_registry import ToolRegistry
+        from tools.registry import ToolRegistry
         return ToolRegistry.get_schemas()

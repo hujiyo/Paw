@@ -2,7 +2,7 @@ import os
 import unittest
 from unittest.mock import patch
 
-from config_utils import resolve_api_key
+from config.utils import resolve_api_key
 
 
 class ResolveApiKeyTests(unittest.TestCase):

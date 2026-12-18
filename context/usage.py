@@ -9,8 +9,8 @@ THOUGHT / TOOL_CALL 语块不会进入请求，因此不计入。
 from dataclasses import dataclass
 from typing import Tuple
 
-from chunk_system import ChunkManager, ChunkType, format_reminder
-from compaction import format_compact_summary
+from .chunks import ChunkManager, ChunkType, format_reminder
+from .compaction import format_compact_summary
 from core.tokens import DEFAULT_COUNTER, count_json, count_text
 
 

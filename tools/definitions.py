@@ -6,14 +6,9 @@
 2. 注册工具到 ToolRegistry（包含上下文策略）
 3. 提供 TOOLS_SCHEMA 供 API 调用使用
 
-架构重构说明：
-- 本次重构保持功能逻辑完全一致
-- shell 相关工具使用 singleton 模式（已有优化）
-- 其他工具暂时使用默认策略（unlimited）
-- 后续可逐步添加压缩策略
 """
 
-from tool_registry import (
+from .registry import (
     ToolRegistry, 
     register_tool, 
     key_constant, 
@@ -24,7 +19,7 @@ from tool_registry import (
 
 
 # ============================================================
-# Schema 定义（保持与原 tools_schema.py 完全一致）
+# Schema 定义
 # ============================================================
 
 SCHEMA_READ_FILE = {
@@ -830,10 +825,9 @@ def deactivate_branch_mode():
 
 
 # ============================================================
-# 向后兼容：静态 TOOLS_SCHEMA
+# 静态 TOOLS_SCHEMA
 # ============================================================
 # 在工具未注册时，提供静态 schema 供导入使用
-# 这样 paw.py 中的 from tools_schema import TOOLS_SCHEMA 仍然有效
 
 TOOLS_SCHEMA = [
     SCHEMA_READ_FILE,

@@ -1,6 +1,6 @@
 import unittest
 
-from effort_config import AUTO_EFFORT, build_effort_settings
+from config.effort import AUTO_EFFORT, build_effort_settings
 
 
 class EffortConfigTests(unittest.TestCase):

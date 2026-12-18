@@ -11,11 +11,11 @@ import asyncio
 from typing import Dict, List, Any, Optional, Callable
 from dataclasses import dataclass
 
-from context_branch import ContextBranch, ContextBranchManager, BranchTrigger
-from chunk_system import ChunkType
-from context_usage import build_context_usage
-from tool_registry import ToolRegistry
-from tool_definitions import register_branch_tools, activate_branch_mode, deactivate_branch_mode
+from .context_branch import ContextBranch, ContextBranchManager, BranchTrigger
+from .chunks import ChunkType
+from .usage import build_context_usage
+from tools.registry import ToolRegistry
+from tools.definitions import register_branch_tools, activate_branch_mode, deactivate_branch_mode
 from call import LLMClient, LLMConfig
 
 

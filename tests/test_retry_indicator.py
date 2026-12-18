@@ -4,8 +4,8 @@ import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
-import ui as ui_module
-from ui import RetryIndicator, UI
+from ui import console as ui_module
+from ui.console import RetryIndicator, UI
 
 
 class _RecordingUI:

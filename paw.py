@@ -28,23 +28,23 @@ if sys.platform == "win32":
     os.environ['PYTHONIOENCODING'] = 'utf-8'
 
 # 导入核心组件
-from tools import BaseTools
-from chunk_system import ChunkManager, ChunkType
-from context_usage import build_context_usage
-from tool_definitions import TOOLS_SCHEMA, register_all_tools, register_web_tools, get_tools_schema
-from web_tools import WebTools
-from tool_registry import ToolRegistry
+from tools.base import BaseTools
+from tools.web import WebTools
+from tools.registry import ToolRegistry
+from tools.definitions import TOOLS_SCHEMA, register_all_tools, register_web_tools, get_tools_schema
+from tools.runtime import run_tool
+from context.chunks import ChunkManager, ChunkType
+from context.usage import build_context_usage
+from context.compaction import CompactionError, summarize_conversation
+from context.branch_executor import AutoContextManager
+from context.reminders import ReminderManager
 from prompts import SystemPrompts, UIPrompts, ToolPrompts
-from ui import UI, ThinkingIndicator, RetryIndicator, format_tool_display
-from branch_executor import AutoContextManager
+from ui.console import UI, ThinkingIndicator, RetryIndicator, format_tool_display
 from call import LLMClient, LLMConfig
-from compaction import CompactionError, summarize_conversation
-from config_utils import resolve_api_key
-from effort_config import AUTO_EFFORT, build_effort_settings
-from mode_prompts import DEFAULT_MODE, build_mode_registry
-from session_store import EmptySessionError, SessionStore, has_valid_user_message
-from tool_runtime import run_tool
-from reminders import ReminderManager
+from config.utils import resolve_api_key
+from config.effort import AUTO_EFFORT, build_effort_settings
+from config.modes import DEFAULT_MODE, build_mode_registry
+from session.store import EmptySessionError, SessionStore, has_valid_user_message
 
 
 @dataclass(frozen=True)

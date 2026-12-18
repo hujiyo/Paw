@@ -5,8 +5,8 @@ import re
 from pathlib import Path
 from unittest.mock import patch
 
-import tool_definitions as td
-from tools import BaseTools
+from tools import definitions as td
+from tools.base import BaseTools
 
 
 class FileToolTests(unittest.TestCase):
@@ -215,7 +215,7 @@ class FileToolTests(unittest.TestCase):
         self.assertIn("rejected by ripgrep", invalid)
 
     def test_grep_reports_missing_ripgrep(self):
-        with patch("tools._ripgrep_executable", return_value=None):
+        with patch("tools.base._ripgrep_executable", return_value=None):
             result = self.tools.grep("foo")
         self.assertTrue(result.startswith("Error:"))
         self.assertIn("ripgrep executable not found", result)

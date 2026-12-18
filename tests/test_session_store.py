@@ -8,8 +8,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from chunk_system import ChunkManager
-from session_store import (
+from context.chunks import ChunkManager
+from session.store import (
     DEFAULT_TITLE,
     EmptySessionError,
     Session,

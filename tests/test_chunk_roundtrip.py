@@ -4,8 +4,8 @@ import json
 import unittest
 from datetime import datetime, timedelta
 
-from chunk_system import Chunk, ChunkManager, ChunkType
-from compaction import format_compact_summary
+from context.chunks import Chunk, ChunkManager, ChunkType
+from context.compaction import format_compact_summary
 
 
 TOOLS_SCHEMA = [

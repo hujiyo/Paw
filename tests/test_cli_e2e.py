@@ -11,8 +11,8 @@ from pathlib import Path
 
 import yaml
 
-from chunk_system import ChunkManager, ChunkType
-from session_store import SessionStore
+from context.chunks import ChunkManager, ChunkType
+from session.store import SessionStore
 from tests.fake_llm_server import FakeLLMServer
 from tests.fake_responses_server import FakeResponsesServer
 
