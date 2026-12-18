@@ -14,6 +14,7 @@ import yaml
 from chunk_system import ChunkManager, ChunkType
 from session_store import SessionStore
 from tests.fake_llm_server import FakeLLMServer
+from tests.fake_responses_server import FakeResponsesServer
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -49,16 +50,21 @@ def system_text(request) -> str:
 
 def make_config(
     server: FakeLLMServer, *, key_env="PAW_E2E_KEY", modes=None, effort=None,
-    show_reasoning=None, chunk_size=64000,
+    show_reasoning=None, chunk_size=64000, api_style="openai",
+    responses_store=None,
 ) -> dict:
     config = {
         "identity": {"name": "Paw", "username": "e2e", "honey": "tester"},
         "api": {
             "key": "",
             "key_env": key_env,
-            "url": f"{server.base_url}/chat/completions",
+            "url": (
+                f"{server.base_url}/responses"
+                if api_style == "responses"
+                else f"{server.base_url}/chat/completions"
+            ),
             "model": "fake-model",
-            "style": "openai",
+            "style": api_style,
             "temperature": 0.2,
             "max_tokens": 321,
             "extra_body": {},
@@ -74,6 +80,8 @@ def make_config(
         config["api"]["effort"] = effort
     if show_reasoning is not None:
         config["api"]["show_reasoning"] = show_reasoning
+    if responses_store is not None:
+        config["api"]["responses_store"] = responses_store
     return config
 
 
@@ -92,12 +100,13 @@ class CliHarnessE2ETests(unittest.TestCase):
 
     def run_cli(self, server, stdin, *, args=(), key="test-key-123",
                 key_env="PAW_E2E_KEY", modes=None, effort=None, show_reasoning=None,
-                chunk_size=64000):
+                chunk_size=64000, api_style="openai", responses_store=None):
         self.config_path.write_text(
             yaml.safe_dump(
                 make_config(
                     server, key_env=key_env, modes=modes, effort=effort,
                     show_reasoning=show_reasoning, chunk_size=chunk_size,
+                    api_style=api_style, responses_store=responses_store,
                 ),
                 allow_unicode=True,
                 sort_keys=False,
@@ -271,6 +280,185 @@ class CliHarnessE2ETests(unittest.TestCase):
             "\n".join(
                 chunk["content"] for chunk in record.chunks if chunk["type"] == "system"
             ),
+        )
+
+    def test_responses_previous_id_sends_only_new_messages(self):
+        with FakeResponsesServer([
+            {"id": "resp_1", "content": "answer one"},
+            {"id": "resp_2", "content": "answer two"},
+        ]) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "first question\nsecond question\n/exit\n",
+                api_style="responses",
+            )
+            self.assertEqual(
+                proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}"
+            )
+            self.assertEqual(len(server.requests), 2)
+            first = server.requests[0]["body"]
+            second = server.requests[1]["body"]
+
+        self.assertTrue(first["store"])
+        self.assertNotIn("previous_response_id", first)
+        self.assertEqual(user_prompts(first["input"]), [
+            {"role": "user", "content": "first question"},
+        ])
+        self.assertEqual(first["input"][0]["role"], "system")
+        self.assertNotIn("instructions", first)
+        self.assertEqual(second["previous_response_id"], "resp_1")
+        self.assertTrue(second["store"])
+        self.assertNotIn("instructions", second)
+        self.assertTrue(all(item.get("role") != "system" for item in second["input"]))
+        self.assertEqual(second["tools"], first["tools"])
+        self.assertEqual(user_prompts(second["input"]), [
+            {"role": "user", "content": "second question"},
+        ])
+        self.assertNotIn(
+            "first question",
+            json.dumps(second["input"], ensure_ascii=False),
+        )
+
+        store = self.session_store()
+        record = store.load(store.list_sessions()[0]["session_id"])
+        states = [
+            chunk["metadata"].get("responses_state")
+            for chunk in record.chunks
+            if chunk["type"] == "assistant"
+        ]
+        self.assertEqual(states, [
+            {"response_id": "resp_1", "model": "fake-model"},
+            {"response_id": "resp_2", "model": "fake-model"},
+        ])
+
+    def test_responses_tool_loop_chains_without_resending_history(self):
+        (self.work / "note.txt").write_text("hello stateful note", encoding="utf-8")
+        with FakeResponsesServer([
+            {
+                "id": "resp_tool",
+                "tool_calls": [{
+                    "call_id": "call_read_1",
+                    "name": "read_file",
+                    "arguments": '{"file_path":"note.txt"}',
+                }],
+            },
+            {"id": "resp_answer", "content": "文件已读取"},
+            {"id": "resp_next", "content": "第二轮回答"},
+        ]) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "请读 note.txt\n继续\n/exit\n",
+                api_style="responses",
+            )
+            self.assertEqual(
+                proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}"
+            )
+            self.assertEqual(len(server.requests), 3)
+            first = server.requests[0]["body"]
+            second = server.requests[1]["body"]
+            third = server.requests[2]["body"]
+
+        self.assertNotIn("previous_response_id", first)
+        self.assertEqual(second["previous_response_id"], "resp_tool")
+        self.assertNotIn("instructions", second)
+        self.assertTrue(all(item.get("role") != "system" for item in second["input"]))
+        self.assertGreaterEqual(len(second["input"]), 1)
+        self.assertTrue(all(
+            item.get("type") == "function_call_output"
+            for item in second["input"]
+        ))
+        self.assertEqual(second["input"][0]["call_id"], "call_read_1")
+        self.assertIn("hello stateful note", second["input"][0]["output"])
+        self.assertNotIn(
+            "请读 note.txt",
+            json.dumps(second["input"], ensure_ascii=False),
+        )
+
+        self.assertEqual(third["previous_response_id"], "resp_answer")
+        self.assertEqual(user_prompts(third["input"]), [
+            {"role": "user", "content": "继续"},
+        ])
+        self.assertNotIn(
+            "请读 note.txt",
+            json.dumps(third["input"], ensure_ascii=False),
+        )
+        self.assertNotIn(
+            "hello stateful note",
+            json.dumps(third["input"], ensure_ascii=False),
+        )
+        self.assertIn("文件已读取", out)
+        self.assertIn("第二轮回答", out)
+
+    def test_responses_expired_state_restarts_with_full_context(self):
+        with FakeResponsesServer([
+            {
+                "id": "resp_old",
+                "content": "第一轮回答",
+                "forget_response": True,
+            },
+            {"id": "resp_new", "content": "重新开始后的回答"},
+        ]) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "first question\nsecond question\n/exit\n",
+                api_style="responses",
+            )
+            self.assertEqual(
+                proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}"
+            )
+            self.assertEqual(len(server.requests), 3)
+            rejected = server.requests[1]["body"]
+            fallback = server.requests[2]["body"]
+
+        self.assertEqual(rejected["previous_response_id"], "resp_old")
+        self.assertEqual(user_prompts(rejected["input"]), [
+            {"role": "user", "content": "second question"},
+        ])
+        self.assertNotIn("previous_response_id", fallback)
+        self.assertTrue(fallback["store"])
+        self.assertEqual(user_prompts(fallback["input"]), [
+            {"role": "user", "content": "first question"},
+            {"role": "user", "content": "second question"},
+        ])
+        self.assertIn("第一轮回答", json.dumps(fallback["input"], ensure_ascii=False))
+        self.assertIn("[Responses]", out)
+        self.assertIn("已重新发送完整上下文", out)
+        self.assertIn("重新开始后的回答", out)
+
+    def test_responses_resume_continues_saved_server_state(self):
+        with FakeResponsesServer([
+            {"id": "resp_1", "content": "第一轮回答"},
+            {"id": "resp_2", "content": "第二轮回答"},
+        ]) as server:
+            proc, out, err = self.run_cli(
+                server, "first question\n/exit\n", api_style="responses"
+            )
+            self.assertEqual(
+                proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}"
+            )
+            proc, out, err = self.run_cli(
+                server,
+                "second question\n/exit\n",
+                api_style="responses",
+                args=("--resume",),
+            )
+            self.assertEqual(
+                proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}"
+            )
+            self.assertEqual(len(server.requests), 2)
+            first = server.requests[0]["body"]
+            resumed = server.requests[1]["body"]
+
+        self.assertNotIn("previous_response_id", first)
+        self.assertEqual(resumed["previous_response_id"], "resp_1")
+        self.assertTrue(resumed["store"])
+        self.assertNotIn("instructions", resumed)
+        self.assertEqual(user_prompts(resumed["input"]), [
+            {"role": "user", "content": "second question"},
+        ])
+        self.assertNotIn(
+            "first question",
+            json.dumps(resumed["input"], ensure_ascii=False),
         )
 
     def test_agents_file_is_injected_on_first_request_and_updated(self):

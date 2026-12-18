@@ -37,6 +37,8 @@ class LLMConfig:
     temperature: float = 0.7
     max_tokens: int = 32768
     extra_body: Optional[Dict[str, Any]] = None
+    # 仅 Responses 使用：store=true 保留响应，让后续请求用 previous_response_id 续链。
+    responses_store: bool = False
 
 
 @dataclass
@@ -51,6 +53,8 @@ class LLMResponse:
     usage: Optional[Usage] = None
     error_kind: Optional[str] = None
     provider_items: Optional[List[Dict[str, Any]]] = field(default=None, repr=False)
+    response_id: Optional[str] = None
+    state_reset_reason: Optional[str] = None
 
     @property
     def is_error(self) -> bool:
@@ -104,6 +108,7 @@ class LLMClient:
             max_tokens=config.max_tokens,
             extra_body=dict(config.extra_body or {}),
             timeout=config.timeout if config.timeout is not None else 60,
+            responses_store=config.responses_store,
         )
 
     async def chat(
@@ -123,6 +128,9 @@ class LLMClient:
         on_retry_wait: Optional[RetryWait] = None,
         extra_body: Optional[Dict[str, Any]] = None,
         effort: Optional[str] = None,
+        previous_response_id: Optional[str] = None,
+        delta_messages: Optional[List[Dict[str, Any]]] = None,
+        responses_store: Optional[bool] = None,
     ) -> LLMResponse:
         """发送一次聊天请求。
 
@@ -164,6 +172,9 @@ class LLMClient:
                 timeout=effective_timeout,
                 extra_body=request_extra,
                 effort=effort,
+                previous_response_id=previous_response_id,
+                delta_messages=delta_messages,
+                responses_store=responses_store,
                 on_delta=on_content,
                 on_reasoning=on_reasoning,
                 on_retry_wait=on_retry_wait,
@@ -203,6 +214,8 @@ class LLMClient:
             provider_items=list(result.provider_items) if result.provider_items else None,
             reasoning=result.reasoning,
             usage=result.usage,
+            response_id=result.response_id,
+            state_reset_reason=result.state_reset_reason,
         )
 
     @staticmethod

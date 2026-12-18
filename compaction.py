@@ -92,7 +92,9 @@ async def summarize_conversation(
     for trim_count in range(max_overflow_trims + 1):
         candidate = [message for group in groups for message in group]
         request = build_compaction_request(candidate, instructions)
-        response = await llm.chat(request, stream=False)
+        response = await llm.chat(
+            request, stream=False, responses_store=False
+        )
 
         if response.finish_reason == "error":
             if (

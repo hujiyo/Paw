@@ -116,6 +116,7 @@ class Paw:
         self.api_temperature = float(api_config.get('temperature', 0.7))
         self.api_max_tokens = int(api_config.get('max_tokens', 32768))
         self.api_extra_body = api_config.get('extra_body') or {}
+        self.api_responses_store = bool(api_config.get('responses_store', True))
         self.show_reasoning = bool(api_config.get('show_reasoning', False))
         self.effort_settings = build_effort_settings(api_config.get('effort'))
         self.tool_timeout = float((config.get('tool_execution') or {}).get('timeout', 30.0))
@@ -129,6 +130,7 @@ class Paw:
             temperature=self.api_temperature,
             max_tokens=self.api_max_tokens,
             extra_body=self.api_extra_body,
+            responses_store=self.api_responses_store,
         ))
         
         # Web 工具（需要 API 配置来生成摘要）
@@ -745,7 +747,12 @@ class Paw:
         return None
     
     async def _call_llm_with_tools(
-        self, messages: List[Dict], tools: List[Dict]
+        self,
+        messages: List[Dict],
+        tools: List[Dict],
+        *,
+        previous_response_id: Optional[str] = None,
+        delta_messages: Optional[List[Dict]] = None,
     ) -> Dict[str, Any]:
         """调用语言模型（支持Function Calling + 流式输出）
         
@@ -830,6 +837,8 @@ class Paw:
                     on_content=on_content,
                     on_reasoning=on_reasoning,
                     on_retry_wait=retry_indicator.wait,
+                    previous_response_id=previous_response_id,
+                    delta_messages=delta_messages,
                 )
             except (KeyboardInterrupt, asyncio.CancelledError):
                 task = asyncio.current_task()
@@ -888,6 +897,12 @@ class Paw:
         provider_items = getattr(response, "provider_items", None)
         if provider_items:
             result["provider_items"] = provider_items
+        response_id = getattr(response, "response_id", None)
+        if response_id:
+            result["response_id"] = response_id
+        state_reset_reason = getattr(response, "state_reset_reason", None)
+        if state_reset_reason:
+            result["state_reset_reason"] = state_reset_reason
         return result
     
     def _tool_timeout_for(self, tool_name: str, args: Dict[str, Any]) -> float:
@@ -1137,14 +1152,28 @@ class Paw:
                     )
                 self._persist_session()
             messages = self.chunk_manager.get_context_for_llm()
+            continuation = self.chunk_manager.get_responses_continuation(
+                self.model
+            )
+            continuation_args: Dict[str, Any] = {}
+            if continuation is not None:
+                continuation_args = {
+                    "previous_response_id": continuation[0],
+                    "delta_messages": continuation[1],
+                }
             
             # 调用支持Function Calling的API
-            assistant_message = await self._call_llm_with_tools(messages, tools)
+            assistant_message = await self._call_llm_with_tools(
+                messages, tools, **continuation_args
+            )
             
             # 提取内容和工具调用
             content = assistant_message.get("content")
             tool_calls = assistant_message.get("tool_calls")
             turn_finish_reason = assistant_message.get("finish_reason", "stop")
+            state_reset_reason = assistant_message.get("state_reset_reason")
+            if state_reset_reason:
+                self.ui.print_dim(f"[Responses] {state_reset_reason}")
 
             if turn_finish_reason == "error":
                 self.ui.print_error(content or "模型请求失败")
@@ -1161,6 +1190,12 @@ class Paw:
                 )
                 if key in assistant_message
             }
+            response_id = assistant_message.get("response_id")
+            if response_id:
+                assistant_metadata["responses_state"] = {
+                    "response_id": response_id,
+                    "model": self.model,
+                }
             if turn_finish_reason == "stopped":
                 assistant_metadata["interrupted"] = True
 

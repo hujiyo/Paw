@@ -95,7 +95,9 @@ class SummarizeConversationTests(unittest.IsolatedAsyncioTestCase):
             llm, [{"role": "user", "content": "继续工作"}], "关注测试"
         )
         self.assertEqual(summary, "交接摘要")
-        self.assertEqual(llm.calls[0][1], {"stream": False})
+        self.assertEqual(
+            llm.calls[0][1], {"stream": False, "responses_store": False}
+        )
         self.assertIn("关注测试", llm.calls[0][0][-1]["content"])
 
     async def test_context_overflow_drops_oldest_user_group_and_retries(self):

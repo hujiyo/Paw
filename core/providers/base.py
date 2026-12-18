@@ -61,6 +61,12 @@ class ChatRequest:
     effort: Optional[str] = None
     # 附加在请求顶层的厂商私有字段，由配置或单次调用提供
     extra_body: Dict[str, Any] = field(default_factory=dict)
+    # Responses 服务端状态：上一响应的 ID，以及只发送该响应之后的新增消息。
+    # 其余协议忽略这两个字段；完整 messages 仍用于回退和用量校准。
+    previous_response_id: Optional[str] = None
+    delta_messages: Optional[List[Dict[str, Any]]] = None
+    # Responses 是否用 store=true 保留响应，供下一轮 previous_response_id 续链。
+    responses_store: bool = False
 
 
 @dataclass
@@ -75,6 +81,10 @@ class ChatResult:
     # Responses 风格的原始 output 条目；其中的 reasoning 可能是不透明的，
     # 无状态续跑必须原样回放，不能由普通消息重新拼出来。
     provider_items: List[Dict[str, Any]] = field(default_factory=list)
+    # 服务端已保存当前响应时返回的 ID，供下一轮 previous_response_id 续链。
+    response_id: Optional[str] = None
+    # 上一响应 ID 失效后改为发送完整上下文时，记录面向用户的恢复说明。
+    state_reset_reason: Optional[str] = None
 
     @property
     def truncated(self) -> bool:

@@ -15,6 +15,9 @@ api:
   model: null
   # openai（Chat Completions）/ responses（Responses）/ anthropic（Messages）；auto 根据 URL 推断
   style: auto
+  # Responses 协议在服务端保存响应并用 previous_response_id 续链；true 时只发送新增消息，
+  # false 时每次发送完整历史（store: false）。其他协议忽略此项。
+  responses_store: true
   temperature: 0.7
   max_tokens: 32768
   # 默认只显示 thinking 状态并在结束后收起为 Thought for N 秒；设为 true 才显示思考正文

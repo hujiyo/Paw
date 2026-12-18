@@ -235,6 +235,9 @@ class ChunkManager:
         """更新最近的系统提示词内容"""
         for chunk in reversed(self.chunks):
             if chunk.chunk_type == ChunkType.SYSTEM:
+                if chunk.content != prompt:
+                    # 旧链路里保存的是旧系统提示词，不能继续用 previous_response_id。
+                    self._invalidate_responses_state_from(0)
                 chunk.content = prompt
                 chunk.tokens = 0
                 chunk.estimate_tokens()
@@ -370,6 +373,8 @@ class ChunkManager:
         """移除与已删工具调用对应的 Responses 输出条目。"""
         if not removed_call_ids:
             return
+        # 助手输出已改变，基于它的服务端链路也不再成立。
+        chunk.metadata.pop("responses_state", None)
         items = chunk.metadata.get("provider_items")
         if not isinstance(items, list):
             return
@@ -388,9 +393,16 @@ class ChunkManager:
 
     def _invalidate_provider_items_from(self, index: int) -> None:
         """历史内容被编辑后，不再回放由旧历史生成的 Responses 条目。"""
+        self._invalidate_responses_state_from(index)
         for chunk in self.chunks[max(index, 0):]:
             if chunk.chunk_type == ChunkType.ASSISTANT:
                 chunk.metadata.pop("provider_items", None)
+
+    def _invalidate_responses_state_from(self, index: int) -> None:
+        """该位置及其后的助手不再引用旧的 Responses 服务端链路。"""
+        for chunk in self.chunks[max(index, 0):]:
+            if chunk.chunk_type == ChunkType.ASSISTANT:
+                chunk.metadata.pop("responses_state", None)
 
     def _remove_tool_call_by_id(self, tool_call_id: str):
         """
@@ -407,6 +419,7 @@ class ChunkManager:
                 new_tool_calls = [tc for tc in tool_calls if tc.get('id') != tool_call_id]
                 
                 if len(new_tool_calls) < len(tool_calls):
+                    self._invalidate_responses_state_from(i)
                     self._prune_provider_items(chunk, {str(tool_call_id)})
                     # 找到了，更新或删除
                     if len(new_tool_calls) == 0 and not chunk.content:
@@ -424,15 +437,21 @@ class ChunkManager:
             chunk = self.chunks[i]
             if (chunk.chunk_type == ChunkType.TOOL_RESULT and 
                 chunk.metadata.get('tool_call_id') == tool_call_id):
+                self._invalidate_responses_state_from(i)
                 self.chunks.pop(i)
                 return
     
-    def get_context_for_llm(self) -> List[Dict[str, Any]]:
+    def get_context_for_llm(
+        self, *, after_index: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
         """
         获取用于LLM的上下文（完整支持OpenAI Function Calling）
         
         将语块转换为OpenAI标准消息格式，支持tool_calls和tool角色。
         终端输出作为普通工具结果进入上下文，不再有独立的屏幕快照语块。
+
+        after_index 指定后只返回该语块之后的新消息；更早的系统提示词
+        已经属于服务端续链的历史，不再重复返回。
         """
         messages = []
         
@@ -452,6 +471,8 @@ class ChunkManager:
             
             # 系统提示词 - 合并为一个system消息
             if chunk.chunk_type == ChunkType.SYSTEM:
+                if after_index is not None and index <= after_index:
+                    continue
                 current_system_content.append(chunk.content)
                 continue
             
@@ -462,6 +483,9 @@ class ChunkManager:
                     "content": "\n".join(current_system_content)
                 })
                 current_system_content = []
+
+            if after_index is not None and index <= after_index:
+                continue
             
             # 用户输入
             if chunk.chunk_type == ChunkType.USER:
@@ -523,6 +547,39 @@ class ChunkManager:
             })
         
         return messages
+
+    def get_responses_continuation(
+        self, model: str
+    ) -> Optional[Tuple[str, List[Dict[str, Any]]]]:
+        """返回 Responses 续链所需的上一响应 ID 与新增消息。
+
+        只有活动上下文中最后一条对模型可见的助手消息仍持有服务端状态，
+        且模型未改变时才续链。任何历史编辑、删除或工具调用裁剪都会清除
+        受影响助手的状态，使这里返回 None 并让下一次请求重新发送完整上下文。
+        """
+        anchor_index: Optional[int] = None
+        anchor: Optional[Chunk] = None
+        for index, chunk in self.get_active_chunks():
+            if (
+                chunk.chunk_type == ChunkType.ASSISTANT
+                and (chunk.content or chunk.metadata.get("tool_calls"))
+            ):
+                anchor_index = index
+                anchor = chunk
+        if anchor is None or anchor_index is None:
+            return None
+
+        state = anchor.metadata.get("responses_state")
+        if not isinstance(state, dict):
+            return None
+        response_id = state.get("response_id")
+        if not isinstance(response_id, str) or not response_id.strip():
+            return None
+        if state.get("model") != model:
+            return None
+        return response_id.strip(), self.get_context_for_llm(
+            after_index=anchor_index
+        )
     
     def print_context(self, show_types: bool = True, use_colors: bool = True, show_llm_view: bool = True):
         """

@@ -409,6 +409,157 @@ class ChunkRoundTripTests(unittest.TestCase):
         self.assertTrue(restored.edit_chunk_content(2, "改写的回答"))
         self.assertNotIn("_provider_items", restored.get_context_for_llm()[-1])
 
+    def test_responses_continuation_returns_only_messages_after_anchor(self):
+        manager = ChunkManager(max_tokens=4096)
+        manager.add_system_prompt("系统")
+        manager.add_user_input("问题一")
+        manager.add_assistant_response(
+            "回答一",
+            metadata={
+                "responses_state": {
+                    "response_id": "resp_1",
+                    "model": "m",
+                }
+            },
+        )
+        manager.add_user_input("问题二")
+        manager.add_reminder("提醒内容", "time-context")
+
+        continuation = manager.get_responses_continuation("m")
+        self.assertIsNotNone(continuation)
+        response_id, messages = continuation
+        self.assertEqual(response_id, "resp_1")
+        self.assertEqual(messages, [
+            {"role": "user", "content": "问题二"},
+            {
+                "role": "user",
+                "content": "<system-reminder>\n提醒内容\n</system-reminder>",
+            },
+        ])
+
+        restored = ChunkManager.from_json(
+            json.loads(json.dumps(manager.to_json(), ensure_ascii=False))
+        )
+        self.assertEqual(restored.get_responses_continuation("m"), continuation)
+
+    def test_responses_continuation_supports_tool_result_delta(self):
+        manager = ChunkManager(max_tokens=4096)
+        manager.add_system_prompt("系统")
+        manager.add_user_input("查天气")
+        manager.add_assistant_response(
+            "",
+            tool_calls=[{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": "{}"},
+            }],
+            metadata={
+                "responses_state": {
+                    "response_id": "resp_tool",
+                    "model": "m",
+                }
+            },
+        )
+        manager.add_tool_result("晴", tool_call_id="call_1", tool_name="get_weather")
+
+        continuation = manager.get_responses_continuation("m")
+        self.assertEqual(continuation, (
+            "resp_tool",
+            [
+                {
+                    "role": "tool",
+                    "content": "晴",
+                    "tool_call_id": "call_1",
+                    "name": "get_weather",
+                },
+            ],
+        ))
+
+    def test_responses_continuation_invalidated_by_edit_and_model_change(self):
+        manager = ChunkManager(max_tokens=4096)
+        manager.add_system_prompt("系统")
+        manager.add_user_input("问题")
+        manager.add_assistant_response(
+            "回答",
+            metadata={
+                "responses_state": {
+                    "response_id": "resp_1",
+                    "model": "m",
+                }
+            },
+        )
+        manager.add_user_input("继续")
+
+        self.assertIsNone(manager.get_responses_continuation("other-model"))
+        self.assertIsNotNone(manager.get_responses_continuation("m"))
+        self.assertTrue(manager.edit_chunk_content(1, "改写的问题"))
+        self.assertIsNone(manager.get_responses_continuation("m"))
+
+    def test_responses_continuation_invalidated_by_system_prompt_change(self):
+        manager = ChunkManager(max_tokens=4096)
+        manager.add_system_prompt("旧系统")
+        manager.add_user_input("问题")
+        manager.add_assistant_response(
+            "回答",
+            metadata={
+                "responses_state": {
+                    "response_id": "resp_1",
+                    "model": "m",
+                }
+            },
+        )
+        manager.add_user_input("继续")
+
+        self.assertIsNotNone(manager.get_responses_continuation("m"))
+        manager.update_latest_system_prompt("新系统")
+        self.assertIsNone(manager.get_responses_continuation("m"))
+
+    def test_responses_continuation_starts_fresh_after_compaction(self):
+        manager = ChunkManager(max_tokens=4096)
+        manager.add_system_prompt("系统")
+        manager.add_user_input("旧问题")
+        manager.add_assistant_response(
+            "旧回答",
+            metadata={
+                "responses_state": {
+                    "response_id": "resp_old",
+                    "model": "m",
+                }
+            },
+        )
+        manager.add_compact_summary("压缩摘要")
+
+        self.assertIsNone(manager.get_responses_continuation("m"))
+
+    def test_responses_continuation_state_removed_with_pruned_tool_call(self):
+        manager = ChunkManager(max_tokens=4096)
+        manager.add_system_prompt("系统")
+        manager.add_user_input("问题")
+        assistant = manager.add_assistant_response(
+            "回答",
+            tool_calls=[{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "demo", "arguments": "{}"},
+            }],
+            metadata={
+                "responses_state": {
+                    "response_id": "resp_1",
+                    "model": "m",
+                },
+                "provider_items": [{
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "demo",
+                    "arguments": "{}",
+                }],
+            },
+        )
+        manager._prune_provider_items(assistant, {"call_1"})
+
+        self.assertNotIn("responses_state", assistant.metadata)
+        self.assertIsNone(manager.get_responses_continuation("m"))
+
     def test_from_json_rejects_invalid_data(self):
         ts = "2026-01-02T03:04:05.123456"
         invalid_inputs = [

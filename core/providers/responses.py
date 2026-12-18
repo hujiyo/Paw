@@ -42,14 +42,34 @@ class ResponsesProvider(Provider):
             headers["Authorization"] = f"Bearer {self.key}"
         return headers
 
-    def build_payload(self, model: str, request: ChatRequest) -> Dict[str, Any]:
+    def build_payload(
+        self,
+        model: str,
+        request: ChatRequest,
+        *,
+        allow_continuation: bool = True,
+    ) -> Dict[str, Any]:
+        extra_fields = dict(self.extra_body)
+        extra_fields.update(request.extra_body or {})
+        # extra_body.store 与普通字段一样优先于接口级默认值。
+        stored = bool(extra_fields.get("store", request.responses_store))
+        use_continuation = bool(
+            stored
+            and allow_continuation
+            and request.previous_response_id
+            and request.delta_messages is not None
+        )
+        input_messages = (
+            request.delta_messages if use_continuation else request.messages
+        )
+
         payload: Dict[str, Any] = {
             "model": model,
-            "input": self._convert_messages(request.messages),
+            "input": self._convert_messages(input_messages),
             "temperature": request.temperature,
             "max_output_tokens": request.max_tokens,
             "stream": request.stream,
-            "store": False,
+            "store": stored,
         }
         if request.tools and self.supports_tools:
             payload["tools"] = [self._convert_tool(tool) for tool in request.tools]
@@ -61,6 +81,10 @@ class ResponsesProvider(Provider):
         # 配置里的厂商私有字段先铺底，单次调用的 extra_params 优先
         payload.update(self.extra_body)
         payload.update(request.extra_body or {})
+        if not allow_continuation:
+            payload.pop("previous_response_id", None)
+        elif use_continuation:
+            payload["previous_response_id"] = str(request.previous_response_id)
         if request.effort:
             reasoning = payload.get("reasoning")
             reasoning = dict(reasoning) if isinstance(reasoning, dict) else {}
@@ -204,15 +228,50 @@ class ResponsesProvider(Provider):
     ) -> ChatResult:
         payload = self.build_payload(model, request)
         timeout = request.timeout if request.timeout is not None else DEFAULT_TIMEOUT
-        session, response = await self._post(
-            self.url, self._headers(), payload, timeout=timeout,
-            on_retry_wait=on_retry_wait,
-        )
+        state_reset_reason: Optional[str] = None
         try:
+            session, response = await self._post(
+                self.url, self._headers(), payload, timeout=timeout,
+                on_retry_wait=on_retry_wait,
+            )
+        except LLMError as exc:
+            can_reset = bool(
+                request.previous_response_id
+                and request.delta_messages is not None
+                and payload.get("store")
+            )
+            if (
+                not can_reset
+                or exc.kind == "context_overflow"
+                or exc.status not in (400, 404)
+            ):
+                raise
+            # 上一响应可能已过期或被网关清理。显式退回完整上下文，
+            # 以新的 store=true 响应重新建立链条；若仍然失败则上报恢复请求的错误。
+            payload = self.build_payload(
+                model, request, allow_continuation=False
+            )
+            state_reset_reason = (
+                "上一段服务端会话已失效，已重新发送完整上下文"
+            )
+            session, response = await self._post(
+                self.url, self._headers(), payload, timeout=timeout,
+                on_retry_wait=on_retry_wait,
+            )
+        try:
+            stored = bool(payload.get("store"))
             content_type = response.headers.get("Content-Type", "").lower()
             if request.stream and "text/event-stream" in content_type:
-                return await self._read_stream(response, on_delta, on_reasoning)
-            return self._parse_response(await self._read_json(response))
+                result = await self._read_stream(
+                    response, on_delta, on_reasoning, stored=stored
+                )
+            else:
+                result = self._parse_response(
+                    await self._read_json(response), stored=stored
+                )
+            if state_reset_reason is not None:
+                result.state_reset_reason = state_reset_reason
+            return result
         finally:
             response.release()
             await session.close()
@@ -222,6 +281,8 @@ class ResponsesProvider(Provider):
         response,
         on_delta: Callable[[str], None],
         on_reasoning: Callable[[str], None],
+        *,
+        stored: bool = False,
     ) -> ChatResult:
         final_response: Optional[Dict[str, Any]] = None
         async for event in self._sse_frames(response):
@@ -266,10 +327,12 @@ class ResponsesProvider(Provider):
                 "模型流式响应中断：未收到 response.completed 或 response.incomplete",
                 kind="upstream",
             )
-        return self._parse_response(final_response)
+        return self._parse_response(final_response, stored=stored)
 
     @classmethod
-    def _parse_response(cls, data: Dict[str, Any]) -> ChatResult:
+    def _parse_response(
+        cls, data: Dict[str, Any], *, stored: bool = False
+    ) -> ChatResult:
         if not isinstance(data, dict):
             raise LLMError("模型返回的 Responses 响应不是对象", kind="upstream")
         error = data.get("error")
@@ -351,6 +414,11 @@ class ResponsesProvider(Provider):
             usage=_parse_usage(data.get("usage") or {}),
             raw=data,
             provider_items=provider_items,
+            response_id=(
+                str(data["id"])
+                if stored and isinstance(data.get("id"), str) and data["id"]
+                else None
+            ),
         )
 
     async def list_models(self, model: str = "") -> List[str]:

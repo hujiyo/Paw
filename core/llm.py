@@ -41,11 +41,13 @@ class LLMClient:
         max_tokens: int = 32768,
         extra_body: Optional[Dict[str, Any]] = None,
         timeout: float = DEFAULT_TIMEOUT,
+        responses_store: bool = False,
     ):
         self.model = model
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.timeout = timeout
+        self.responses_store = bool(responses_store)
         self.provider: Provider = build_provider(
             api_url, api_key, style, extra_body
         )
@@ -61,11 +63,13 @@ class LLMClient:
         max_tokens: int = 32768,
         extra_body: Optional[Dict[str, Any]] = None,
         timeout: float = DEFAULT_TIMEOUT,
+        responses_store: bool = False,
     ) -> None:
         self.model = model
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.timeout = timeout
+        self.responses_store = bool(responses_store)
         self.provider = build_provider(
             api_url, api_key, style, extra_body
         )
@@ -86,6 +90,9 @@ class LLMClient:
         extra_body: Optional[Dict[str, Any]] = None,
         model: Optional[str] = None,
         effort: Optional[str] = None,
+        previous_response_id: Optional[str] = None,
+        delta_messages: Optional[List[Dict[str, Any]]] = None,
+        responses_store: Optional[bool] = None,
     ) -> ChatResult:
         request = ChatRequest(
             messages=messages,
@@ -97,6 +104,12 @@ class LLMClient:
             timeout=self.timeout if timeout is None else timeout,
             effort=effort,
             extra_body=dict(extra_body or {}),
+            previous_response_id=previous_response_id,
+            delta_messages=delta_messages,
+            responses_store=(
+                self.responses_store if responses_store is None
+                else bool(responses_store)
+            ),
         )
         result = await self.provider.chat(
             model or self.model,

@@ -501,6 +501,155 @@ class ProviderFacadeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.finish_reason, "error")
         self.assertIn("中断", response.content or "")
 
+    async def test_responses_store_uses_previous_id_and_only_new_input(self):
+        first_body = {
+            "id": "resp_1",
+            "status": "completed",
+            "output": [{
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "第一轮回答"}],
+            }],
+        }
+        second_body = {
+            "id": "resp_2",
+            "status": "completed",
+            "output": [{
+                "id": "msg_2",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "第二轮回答"}],
+            }],
+        }
+        bodies = [first_body, second_body]
+        client = LLMClient(LLMConfig(
+            RESPONSES_URL, "m", TEST_KEY,
+            style="responses", responses_store=True,
+        ))
+        patcher, calls = _capture_post(
+            ResponsesProvider, lambda: FakeResponse(body=bodies.pop(0))
+        )
+        history = MESSAGES + [
+            {"role": "assistant", "content": "第一轮回答"},
+            {"role": "user", "content": "继续"},
+        ]
+        delta = [{"role": "user", "content": "继续"}]
+        with patcher:
+            first = await client.chat(MESSAGES, stream=False)
+            second = await client.chat(
+                history,
+                previous_response_id="resp_1",
+                delta_messages=delta,
+                stream=False,
+            )
+
+        self.assertEqual(len(calls), 2)
+        first_payload = calls[0]["payload"]
+        self.assertTrue(first_payload["store"])
+        self.assertNotIn("instructions", first_payload)
+        self.assertEqual(first_payload["input"], [
+            {"role": "system", "content": "你是助手"},
+            {"role": "user", "content": "你好"},
+        ])
+        self.assertNotIn("previous_response_id", first_payload)
+        self.assertEqual(first.response_id, "resp_1")
+
+        second_payload = calls[1]["payload"]
+        self.assertTrue(second_payload["store"])
+        self.assertEqual(second_payload["previous_response_id"], "resp_1")
+        self.assertNotIn("instructions", second_payload)
+        self.assertEqual(second_payload["input"], [{"role": "user", "content": "继续"}])
+        self.assertEqual(second.response_id, "resp_2")
+        self.assertEqual(second.content, "第二轮回答")
+
+    async def test_responses_store_false_ignores_continuation(self):
+        body = {
+            "id": "resp_unused",
+            "status": "completed",
+            "output": [{
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "回答"}],
+            }],
+        }
+        client = LLMClient(LLMConfig(RESPONSES_URL, "m", TEST_KEY))
+        patcher, calls = _capture_post(
+            ResponsesProvider, lambda: FakeResponse(body=body)
+        )
+        with patcher:
+            response = await client.chat(
+                MESSAGES,
+                previous_response_id="resp_old",
+                delta_messages=[{"role": "user", "content": "只发送这一条"}],
+                stream=False,
+            )
+
+        payload = calls[0]["payload"]
+        self.assertFalse(payload["store"])
+        self.assertNotIn("previous_response_id", payload)
+        self.assertEqual(payload["input"], [
+            {"role": "system", "content": "你是助手"},
+            {"role": "user", "content": "你好"},
+        ])
+        self.assertIsNone(response.response_id)
+
+    async def test_responses_expired_previous_id_resets_with_full_context(self):
+        body = {
+            "id": "resp_new",
+            "status": "completed",
+            "output": [{
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "重新回答"}],
+            }],
+        }
+        history = MESSAGES + [
+            {"role": "assistant", "content": "第一轮回答"},
+            {"role": "user", "content": "继续"},
+        ]
+        delta = [{"role": "user", "content": "继续"}]
+        calls = []
+
+        async def fake_post(provider, url, headers, payload, timeout,
+                            retries=5, on_retry_wait=None):
+            calls.append(json.loads(json.dumps(payload, ensure_ascii=False)))
+            if len(calls) == 1:
+                raise ProviderLLMError(
+                    "previous response not found", kind="upstream", status=404
+                )
+            return FakeSession(), FakeResponse(body=body)
+
+        client = LLMClient(LLMConfig(
+            RESPONSES_URL, "m", TEST_KEY,
+            style="responses", responses_store=True,
+        ))
+        with mock.patch.object(ResponsesProvider, "_post", new=fake_post):
+            response = await client.chat(
+                history,
+                previous_response_id="resp_old",
+                delta_messages=delta,
+                stream=False,
+            )
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["previous_response_id"], "resp_old")
+        self.assertEqual(calls[0]["input"], [{"role": "user", "content": "继续"}])
+        self.assertNotIn("previous_response_id", calls[1])
+        self.assertTrue(calls[1]["store"])
+        self.assertNotIn("instructions", calls[1])
+        self.assertEqual(calls[1]["input"], [
+            {"role": "system", "content": "你是助手"},
+            {"role": "user", "content": "你好"},
+            {"role": "assistant", "content": "第一轮回答"},
+            {"role": "user", "content": "继续"},
+        ])
+        self.assertEqual(response.response_id, "resp_new")
+        self.assertIn("服务端会话已失效", response.state_reset_reason or "")
+        self.assertFalse(response.is_error)
+
     async def test_openai_stream_text_reasoning_tool_calls_and_request(self):
         sse = _openai_sse([
             {"choices": [{"delta": {"role": "assistant", "reasoning_content": "先"},
