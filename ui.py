@@ -395,8 +395,7 @@ class UI:
     # 工具结果最大宽度
     TOOL_RESULT_WIDTH = 60
 
-    def __init__(self, minimal_mode: bool = False):
-        self.minimal_mode = minimal_mode
+    def __init__(self):
         self.start_time = datetime.now()
         self.performance_data = {
             'last_response_time': 0,
@@ -692,9 +691,6 @@ class UI:
 
     def format_status_bar(self, extra_info: Optional[Dict] = None) -> str:
         """极其简约的状态栏，仅作为分割线上的信息"""
-        if self.minimal_mode:
-            return ""
-            
         parts = []
         # 运行时间
         runtime = str(datetime.now() - self.start_time).split('.')[0]
@@ -726,9 +722,6 @@ class UI:
         return f"{self.COLORS['dim']}{char * length}{Style.RESET_ALL}"
 
     def format_debug_info(self, info: Dict[str, Any]) -> str:
-        if self.minimal_mode:
-            return ""
-        
         lines = [f"\n{self.COLORS['dim']}--- Debug Info ---{Style.RESET_ALL}"]
         for k, v in info.items():
             lines.append(f"{self.COLORS['dim']}{k}: {v}{Style.RESET_ALL}")

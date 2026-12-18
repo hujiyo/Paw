@@ -61,14 +61,13 @@ class Paw:
     统一标准启动，完全可视化，上帝视角
     """
 
-    def __init__(self, api_url: str = None, model: str = None, api_key: str = None, minimal: bool = False, workspace_dir: str = None):
+    def __init__(self, api_url: str = None, model: str = None, api_key: str = None, workspace_dir: str = None):
         """初始化
 
         Args:
             api_url: API地址，如果为None则从config.yaml或环境变量读取
             model: 模型名称，如果为None则从config.yaml或环境变量读取
             api_key: API密钥，如果为None则从config.yaml或环境变量读取
-            minimal: 是否使用极简模式（减少状态栏等装饰）
             workspace_dir: 工作目录路径，如果为None则从 PAW_HOME 环境变量读取
         """
         # 基础配置
@@ -80,7 +79,7 @@ class Paw:
             self._startup_marks.append((label, now - self._startup_t0))
 
         # UI系统（统一入口）
-        self.ui = UI(minimal_mode=minimal)
+        self.ui = UI()
         _mark("UI 初始化")
 
         # 读取配置文件
@@ -1635,11 +1634,6 @@ async def main():
         help='工作目录路径 (默认: PAW_HOME 环境变量)'
     )
     parser.add_argument(
-        '--minimal', '-m',
-        action='store_true',
-        help='使用极简模式'
-    )
-    parser.add_argument(
         '--resume',
         nargs='?',
         const='__latest__',
@@ -1667,7 +1661,7 @@ async def main():
     
     # 创建并运行Paw
     try:
-        paw = Paw(workspace_dir=workspace_dir, minimal=args.minimal)
+        paw = Paw(workspace_dir=workspace_dir)
         paw._startup_resume = args.resume
     except ValueError as e:
         print(f"[配置] {e}", file=sys.stderr)
