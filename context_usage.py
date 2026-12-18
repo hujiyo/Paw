@@ -66,10 +66,14 @@ def build_context_usage(
         if chunk.chunk_type == ChunkType.USER:
             conversation_tokens += count_text(chunk.content)
         elif chunk.chunk_type == ChunkType.ASSISTANT:
-            conversation_tokens += count_text(chunk.content)
-            tool_calls = chunk.metadata.get("tool_calls")
-            if tool_calls:
-                conversation_tokens += count_json(tool_calls)
+            provider_items = chunk.metadata.get("provider_items")
+            if provider_items:
+                conversation_tokens += count_json(provider_items)
+            else:
+                conversation_tokens += count_text(chunk.content)
+                tool_calls = chunk.metadata.get("tool_calls")
+                if tool_calls:
+                    conversation_tokens += count_json(tool_calls)
         elif chunk.chunk_type == ChunkType.TOOL_RESULT:
             tool_result_tokens += count_text(chunk.content)
         elif chunk.chunk_type == ChunkType.COMPACT:

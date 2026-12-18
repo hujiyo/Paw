@@ -10,9 +10,10 @@ api:
   key: ""
   # 非空时只从该环境变量读取密钥；变量缺失会直接报错，不回退到 key
   key_env: ANTHROPIC_AUTH_TOKEN
+  # 可填完整对话端点，也可填服务根地址或版本根地址（如 .../v1）；Paw 会按 style 补全
   url: https://open.bigmodel.cn/api/coding/paas/v4/chat/completions
   model: null
-  # openai / anthropic / azure；auto 根据 URL 推断
+  # openai（Chat Completions）/ responses（Responses）/ anthropic（Messages）；auto 根据 URL 推断
   style: auto
   temperature: 0.7
   max_tokens: 32768

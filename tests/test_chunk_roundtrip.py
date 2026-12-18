@@ -383,6 +383,32 @@ class ChunkRoundTripTests(unittest.TestCase):
             ],
         )
 
+    def test_responses_provider_items_roundtrip_and_edit_invalidation(self):
+        items = [{
+            "id": "rs_1",
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "推理"}],
+            "encrypted_content": "opaque",
+        }]
+        manager = ChunkManager(max_tokens=4096)
+        manager.add_system_prompt("系统")
+        manager.add_user_input("问题")
+        manager.add_assistant_response(
+            "回答", metadata={"provider_items": copy.deepcopy(items)}
+        )
+
+        message = manager.get_context_for_llm()[-1]
+        self.assertEqual(message["_provider_items"], items)
+        self.assertEqual(message["content"], "回答")
+
+        restored = ChunkManager.from_json(json.loads(json.dumps(manager.to_json())))
+        self.assertEqual(
+            restored.get_context_for_llm()[-1]["_provider_items"], items
+        )
+
+        self.assertTrue(restored.edit_chunk_content(2, "改写的回答"))
+        self.assertNotIn("_provider_items", restored.get_context_for_llm()[-1])
+
     def test_from_json_rejects_invalid_data(self):
         ts = "2026-01-02T03:04:05.123456"
         invalid_inputs = [

@@ -12,13 +12,14 @@ from call import LLMClient, LLMConfig, LLMError, LLMResponse
 from core.llm import LLMClient as CoreLLMClient
 from core.providers import (
     AnthropicProvider,
-    AzureProvider,
     OpenAIProvider,
+    ResponsesProvider,
     build_provider,
     detect_style,
 )
 from core.providers import base as provider_base
 from core.providers.base import (
+    ChatRequest,
     ChatResult,
     LLMError as ProviderLLMError,
     Usage,
@@ -48,7 +49,7 @@ TOOLS = [{
 
 OPENAI_URL = "https://llm.example.test/v1/chat/completions"
 ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
-AZURE_URL = "https://demo.openai.azure.com/openai/deployments/deploy-1/chat/completions"
+RESPONSES_URL = "https://gateway.example.test/v1/responses"
 TEST_KEY = "unit-test-key"
 
 
@@ -148,6 +149,15 @@ def _anthropic_sse(events):
     return lines
 
 
+def _responses_sse(events):
+    lines = []
+    for event in events:
+        lines.append(f"event: {event['type']}\n")
+        lines.append("data: " + json.dumps(event, ensure_ascii=False) + "\n")
+        lines.append("\n")
+    return lines
+
+
 class ProviderFacadeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self._counter_state = (DEFAULT_COUNTER.scale, DEFAULT_COUNTER.samples)
@@ -162,21 +172,334 @@ class ProviderFacadeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(detect_style("http://127.0.0.1:1234/v1/chat/completions"), "openai")
         self.assertEqual(detect_style("https://api.anthropic.com/v1/messages"), "anthropic")
         self.assertEqual(detect_style("https://gateway.example.test/v1/messages?beta=true"), "anthropic")
-        self.assertEqual(detect_style(AZURE_URL), "azure")
-        self.assertEqual(
-            detect_style("https://demo.cognitiveservices.azure.com/openai/deployments/d/chat/completions"),
-            "azure",
-        )
-        self.assertEqual(
-            detect_style("https://gateway.example.test/v1/deployments/d/chat/completions"),
-            "azure",
-        )
+        self.assertEqual(detect_style(RESPONSES_URL), "responses")
         self.assertIsInstance(build_provider(OPENAI_URL, TEST_KEY), OpenAIProvider)
         self.assertIsInstance(build_provider(OPENAI_URL, TEST_KEY, " OPENAI "), OpenAIProvider)
         self.assertIsInstance(build_provider(ANTHROPIC_URL, TEST_KEY), AnthropicProvider)
-        self.assertIsInstance(build_provider(AZURE_URL, TEST_KEY), AzureProvider)
+        self.assertIsInstance(build_provider(RESPONSES_URL, TEST_KEY), ResponsesProvider)
+        self.assertIsInstance(build_provider(RESPONSES_URL, TEST_KEY, " responses "), ResponsesProvider)
         with self.assertRaises(ValueError):
             build_provider(OPENAI_URL, TEST_KEY, "unknown-protocol")
+
+    def test_endpoint_urls_accept_base_and_full_forms(self):
+        openai_cases = [
+            ("https://gateway.example.test/v1", "https://gateway.example.test/v1/chat/completions"),
+            ("https://gateway.example.test/v1/", "https://gateway.example.test/v1/chat/completions"),
+            ("https://gateway.example.test", "https://gateway.example.test/v1/chat/completions"),
+            (
+                "https://gateway.example.test/api/coding/paas/v4",
+                "https://gateway.example.test/api/coding/paas/v4/chat/completions",
+            ),
+            (
+                "https://gateway.example.test/custom/chat/completions?foo=1",
+                "https://gateway.example.test/custom/chat/completions?foo=1",
+            ),
+        ]
+        for raw, expected in openai_cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(OpenAIProvider(raw, TEST_KEY).url, expected)
+
+        anthropic_cases = [
+            ("https://gateway.example.test/", "https://gateway.example.test/v1/messages"),
+            ("https://gateway.example.test", "https://gateway.example.test/v1/messages"),
+            ("https://gateway.example.test/v1", "https://gateway.example.test/v1/messages"),
+            ("https://gateway.example.test/v1/", "https://gateway.example.test/v1/messages"),
+            ("https://gateway.example.test/anthropic", "https://gateway.example.test/anthropic/v1/messages"),
+            (
+                "https://gateway.example.test/v1/messages?beta=true",
+                "https://gateway.example.test/v1/messages?beta=true",
+            ),
+        ]
+        for raw, expected in anthropic_cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(AnthropicProvider(raw, TEST_KEY).url, expected)
+
+        responses_cases = [
+            ("https://gateway.example.test/v1", "https://gateway.example.test/v1/responses"),
+            ("https://gateway.example.test/v1/", "https://gateway.example.test/v1/responses"),
+            ("https://gateway.example.test", "https://gateway.example.test/v1/responses"),
+            (
+                "https://gateway.example.test/custom",
+                "https://gateway.example.test/custom/responses",
+            ),
+            (RESPONSES_URL + "?foo=1", RESPONSES_URL + "?foo=1"),
+        ]
+        for raw, expected in responses_cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(ResponsesProvider(raw, TEST_KEY).url, expected)
+
+    def test_chat_completions_does_not_send_provider_only_fields(self):
+        provider = OpenAIProvider(OPENAI_URL, TEST_KEY)
+        payload = provider.build_payload("m", ChatRequest(messages=[{
+            "role": "assistant",
+            "content": "ok",
+            "_provider_items": [{"type": "reasoning", "encrypted_content": "opaque"}],
+        }]))
+        self.assertEqual(payload["messages"], [{
+            "role": "assistant",
+            "content": "ok",
+        }])
+
+    async def test_base_url_is_used_for_chat_requests(self):
+        openai_body = {
+            "choices": [{
+                "message": {"content": "ok"},
+                "finish_reason": "stop",
+            }],
+        }
+        patcher, calls = _capture_post(OpenAIProvider, lambda: FakeResponse(body=openai_body))
+        with patcher:
+            client = LLMClient(LLMConfig(
+                "https://gateway.example.test/v1", "m", TEST_KEY,
+            ))
+            response = await client.chat(MESSAGES, stream=False)
+        self.assertEqual(response.content, "ok")
+        self.assertEqual(calls[0]["url"], "https://gateway.example.test/v1/chat/completions")
+
+        anthropic_body = {
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+        }
+        patcher, calls = _capture_post(
+            AnthropicProvider, lambda: FakeResponse(body=anthropic_body)
+        )
+        with patcher:
+            client = LLMClient(LLMConfig(
+                "https://gateway.example.test/", "m", TEST_KEY,
+                style="anthropic",
+            ))
+            response = await client.chat(MESSAGES, stream=False)
+        self.assertEqual(response.content, "ok")
+        self.assertEqual(calls[0]["url"], "https://gateway.example.test/v1/messages")
+
+    async def test_base_url_is_used_for_model_listing(self):
+        with mock.patch(
+            "core.providers.openai.fetch_models", new=mock.AsyncMock(return_value=["m"])
+        ) as fetch:
+            await OpenAIProvider("https://gateway.example.test/v1", TEST_KEY).list_models()
+        self.assertEqual(fetch.await_args.args[0], "https://gateway.example.test/v1/models")
+
+        with mock.patch(
+            "core.providers.anthropic.fetch_models", new=mock.AsyncMock(return_value=["m"])
+        ) as fetch:
+            await AnthropicProvider("https://gateway.example.test/", TEST_KEY).list_models()
+        self.assertEqual(fetch.await_args.args[0], "https://gateway.example.test/v1/models")
+
+        with mock.patch(
+            "core.providers.responses.fetch_models", new=mock.AsyncMock(return_value=["m"])
+        ) as fetch:
+            await ResponsesProvider(
+                "https://gateway.example.test/v1", TEST_KEY
+            ).list_models()
+        self.assertEqual(fetch.await_args.args[0], "https://gateway.example.test/v1/models")
+
+    async def test_responses_request_items_tools_and_response(self):
+        history = [
+            {"role": "system", "content": "你是助手"},
+            {"role": "user", "content": "查天气"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\": \"北京\"}"},
+                }],
+                "_provider_items": [
+                    {
+                        "id": "rs_1",
+                        "type": "reasoning",
+                        "summary": [{"type": "summary_text", "text": "先分析"}],
+                        "encrypted_content": "opaque",
+                    },
+                    {
+                        "id": "fc_1",
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "name": "get_weather",
+                        "arguments": "{\"city\": \"北京\"}",
+                        "status": "completed",
+                    },
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "晴 25 度"},
+        ]
+        body = {
+            "id": "resp_1",
+            "object": "response",
+            "status": "completed",
+            "output": [
+                {
+                    "id": "rs_2",
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "看结果"}],
+                },
+                {
+                    "id": "msg_2",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "phase": "final_answer",
+                    "content": [{
+                        "type": "output_text",
+                        "text": "北京今天晴。",
+                        "annotations": [],
+                    }],
+                },
+            ],
+            "usage": {
+                "input_tokens": 12,
+                "output_tokens": 7,
+                "output_tokens_details": {"reasoning_tokens": 3},
+            },
+        }
+        client = LLMClient(LLMConfig(
+            RESPONSES_URL, "m", TEST_KEY, style="responses",
+        ))
+        patcher, calls = _capture_post(
+            ResponsesProvider, lambda: FakeResponse(body=body)
+        )
+        with patcher:
+            response = await client.chat(
+                history, tools=TOOLS, effort="high", max_tokens=1234
+            )
+
+        self.assertEqual(len(calls), 1)
+        call = calls[0]
+        self.assertEqual(call["url"], RESPONSES_URL)
+        self.assertEqual(call["headers"], {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {TEST_KEY}",
+        })
+        payload = call["payload"]
+        self.assertEqual(payload["model"], "m")
+        self.assertEqual(payload["max_output_tokens"], 1234)
+        self.assertFalse(payload["stream"])
+        self.assertFalse(payload["store"])
+        self.assertEqual(payload["reasoning"], {"effort": "high", "summary": "auto"})
+        self.assertIn("reasoning.encrypted_content", payload["include"])
+        self.assertEqual(payload["tool_choice"], "auto")
+        self.assertEqual(payload["tools"], [{
+            "type": "function",
+            "name": "get_weather",
+            "description": "查询天气",
+            "parameters": TOOLS[0]["function"]["parameters"],
+        }])
+        items = payload["input"]
+        self.assertEqual(items[0], {"role": "system", "content": "你是助手"})
+        self.assertEqual(items[1], {"role": "user", "content": "查天气"})
+        self.assertEqual(items[2]["type"], "reasoning")
+        self.assertEqual(items[2]["encrypted_content"], "opaque")
+        self.assertEqual(items[3]["type"], "function_call")
+        self.assertEqual(items[3]["call_id"], "call_1")
+        self.assertEqual(items[4], {
+            "type": "function_call_output",
+            "call_id": "call_1",
+            "output": "晴 25 度",
+        })
+        self.assertEqual(response.content, "北京今天晴。")
+        self.assertEqual(response.reasoning, "看结果")
+        self.assertEqual(response.finish_reason, "stop")
+        self.assertFalse(response.has_tool_calls)
+        self.assertEqual(response.usage, Usage(
+            prompt_tokens=12, completion_tokens=7, reasoning_tokens=3
+        ))
+        self.assertEqual(len(response.provider_items), 2)
+        self.assertEqual(response.provider_items[0]["type"], "reasoning")
+        self.assertEqual(response.raw, body)
+
+    async def test_responses_stream_text_reasoning_and_tool_calls(self):
+        final_response = {
+            "id": "resp_stream",
+            "object": "response",
+            "status": "completed",
+            "output": [
+                {
+                    "id": "rs_1",
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "先思考"}],
+                    "encrypted_content": "opaque",
+                },
+                {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "好的\n\n我先查一下"}],
+                },
+                {
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "call_id": "call_abc",
+                    "name": "get_weather",
+                    "arguments": "{\"city\": \"北京\"}",
+                    "status": "completed",
+                },
+            ],
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "output_tokens_details": {"reasoning_tokens": 2},
+            },
+        }
+        events = [
+            {"type": "response.created", "response": {"id": "resp_stream", "status": "in_progress"}},
+            {"type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "output_index": 0, "delta": "先思考"},
+            {"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 1, "delta": "好的\n\n"},
+            {"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 1, "delta": "我先查一下"},
+            {"type": "response.function_call_arguments.delta", "item_id": "fc_1", "output_index": 2, "delta": "{\"city\": \"北京\"}"},
+            {"type": "response.completed", "response": final_response},
+        ]
+        client = LLMClient(LLMConfig(RESPONSES_URL, "m", TEST_KEY))
+        patcher, calls = _capture_post(
+            ResponsesProvider, lambda: FakeResponse(lines=_responses_sse(events))
+        )
+        content_chunks = []
+        reasoning_chunks = []
+        with patcher:
+            response = await client.chat(
+                MESSAGES,
+                tools=TOOLS,
+                stream=True,
+                on_content=content_chunks.append,
+                on_reasoning=reasoning_chunks.append,
+            )
+
+        self.assertEqual(calls[0]["url"], RESPONSES_URL)
+        self.assertTrue(calls[0]["payload"]["stream"])
+        self.assertEqual(content_chunks, ["好的\n\n", "我先查一下"])
+        self.assertEqual(reasoning_chunks, ["先思考"])
+        self.assertFalse(response.is_error)
+        self.assertEqual(response.content, "好的\n\n我先查一下")
+        self.assertEqual(response.reasoning, "先思考")
+        self.assertEqual(response.finish_reason, "tool_calls")
+        self.assertEqual(len(response.tool_calls), 1)
+        self.assertEqual(response.tool_calls[0]["id"], "call_abc")
+        self.assertEqual(response.tool_calls[0]["function"]["name"], "get_weather")
+        self.assertEqual(
+            json.loads(response.tool_calls[0]["function"]["arguments"]),
+            {"city": "北京"},
+        )
+        self.assertEqual(response.usage, Usage(
+            prompt_tokens=10, completion_tokens=5, reasoning_tokens=2
+        ))
+        self.assertEqual(len(response.provider_items), 3)
+        self.assertEqual(response.provider_items[0]["encrypted_content"], "opaque")
+
+    async def test_responses_stream_without_completion_is_error(self):
+        events = [{
+            "type": "response.created",
+            "response": {"id": "resp_partial", "status": "in_progress"},
+        }]
+        client = LLMClient(LLMConfig(RESPONSES_URL, "m", TEST_KEY))
+        patcher, _ = _capture_post(
+            ResponsesProvider, lambda: FakeResponse(lines=_responses_sse(events))
+        )
+        with patcher:
+            response = await client.chat(MESSAGES, stream=True)
+        self.assertTrue(response.is_error)
+        self.assertEqual(response.finish_reason, "error")
+        self.assertIn("中断", response.content or "")
 
     async def test_openai_stream_text_reasoning_tool_calls_and_request(self):
         sse = _openai_sse([
@@ -487,54 +810,6 @@ class ProviderFacadeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second["function"]["name"], "ping")
         self.assertEqual(json.loads(second["function"]["arguments"]), {"mode": "start-input"})
 
-    async def test_azure_request_url_and_payload(self):
-        body = {
-            "choices": [{"message": {"content": "Azure 回答"}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 3, "completion_tokens": 2},
-        }
-        client = LLMClient(LLMConfig(
-            api_url=AZURE_URL, model="deploy-1", api_key=TEST_KEY, timeout=8
-        ))
-        patcher, calls = _capture_post(
-            OpenAIProvider, lambda: FakeResponse(body=body)
-        )
-        with patcher:
-            response = await client.chat(
-                MESSAGES, stream=True, max_tokens=77, extra_params={"thinking": "disabled"}
-            )
-
-        self.assertEqual(len(calls), 1)
-        call = calls[0]
-        self.assertEqual(call["url"], AZURE_URL + "?api-version=2024-10-21")
-        self.assertEqual(call["headers"], {
-            "Content-Type": "application/json",
-            "api-key": TEST_KEY,
-        })
-        self.assertNotIn("Authorization", call["headers"])
-        payload = call["payload"]
-        self.assertEqual(payload["model"], "deploy-1")
-        self.assertTrue(payload["stream"])
-        self.assertNotIn("stream_options", payload)
-        self.assertEqual(payload["max_tokens"], 77)
-        self.assertEqual(payload["thinking"], "disabled")
-        self.assertEqual(call["timeout"], 8)
-        self.assertEqual(response.content, "Azure 回答")
-        self.assertEqual(response.finish_reason, "stop")
-        self.assertEqual(response.raw, body)
-        self.assertIsNone(response.tool_calls)
-
-        with_version = build_provider(
-            AZURE_URL + "?api-version=2025-01-01", TEST_KEY
-        )
-        self.assertEqual(with_version._request_url(), AZURE_URL + "?api-version=2025-01-01")
-        explicit = build_provider(
-            "https://custom.example.test/v1/chat/completions?foo=bar", TEST_KEY, "azure"
-        )
-        self.assertEqual(
-            explicit._request_url(),
-            "https://custom.example.test/v1/chat/completions?foo=bar&api-version=2024-10-21",
-        )
-
     async def test_effort_is_placed_in_protocol_specific_fields(self):
         openai_body = {
             "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
@@ -554,16 +829,6 @@ class ProviderFacadeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertNotIn("reasoning_effort", calls[0]["payload"])
         self.assertEqual(calls[1]["payload"]["reasoning_effort"], "high")
-
-        azure_client = LLMClient(LLMConfig(
-            api_url=AZURE_URL, model="deploy-1", api_key=TEST_KEY
-        ))
-        patcher, azure_calls = _capture_post(
-            AzureProvider, lambda: FakeResponse(body=openai_body)
-        )
-        with patcher:
-            await azure_client.chat(MESSAGES, effort="max")
-        self.assertEqual(azure_calls[0]["payload"]["reasoning_effort"], "max")
 
         anthropic_body = {
             "content": [{"type": "text", "text": "ok"}],

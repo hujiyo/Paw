@@ -107,6 +107,26 @@ class ContextUsageTests(unittest.TestCase):
         )
         self.assertNotEqual(before, self.tokens(calibrated)["conversation"])
 
+    def test_responses_provider_items_are_counted_as_conversation(self):
+        items = [{
+            "id": "rs_1",
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "推理摘要"}],
+            "encrypted_content": "opaque-reasoning",
+        }]
+        manager = ChunkManager(max_tokens=10000, tools_schema=TOOLS_SCHEMA)
+        manager.add_system_prompt("系统")
+        manager.add_user_input("问题")
+        manager.add_assistant_response(
+            "回答", metadata={"provider_items": items}
+        )
+
+        usage = build_context_usage(manager, "demo-model")
+        tokens = self.tokens(usage)
+        self.assertEqual(
+            tokens["conversation"], count_text("问题") + count_json(items)
+        )
+
     def test_compaction_summary_replaces_archived_messages(self):
         summary = "这段摘要替代之前的对话。"
         manager = ChunkManager(max_tokens=10000, tools_schema=TOOLS_SCHEMA)

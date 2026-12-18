@@ -1,6 +1,6 @@
 # Paw
 
-Paw 是一个运行在终端里的本地 Agent harness：通过工具调用操作文件、终端和网页，通过 SQLite 持久化会话，支持 OpenAI / Anthropic / Azure 协议、流式输出、推理内容展示、会话恢复、Skills 和多模式。
+Paw 是一个运行在终端里的本地 Agent harness：通过工具调用操作文件、终端和网页，通过 SQLite 持久化会话，支持 Chat Completions / Responses / Anthropic Messages 协议、流式输出、推理内容展示、会话恢复、Skills 和多模式。
 
 当前代码基线是本地 `new_main` 分支。
 
@@ -51,7 +51,23 @@ tool_execution:
 
 ### 模型协议
 
-`api.style` 支持 `openai`、`anthropic`、`azure` 和 `auto`。`auto` 会按 URL 推断协议：包含 `anthropic` 或路径以 `/messages` 结尾时用 Anthropic，Azure 域名或 `/deployments/` 时用 Azure，其余用 OpenAI 兼容协议。
+`api.style` 支持 `openai`、`responses`、`anthropic` 和 `auto`：
+
+- `openai`：OpenAI Chat Completions 兼容协议
+- `responses`：OpenAI Responses 协议
+- `anthropic`：Anthropic Messages 协议
+
+`auto` 会按 URL 推断协议：包含 `anthropic` 或路径以 `/messages` 结尾时用 Anthropic，路径以 `/responses` 结尾时用 Responses，其余用 OpenAI Chat Completions。
+
+`api.url` 可以填完整的对话端点，也可以填服务根地址或版本根地址：
+
+- Chat Completions（`style: openai`）：`https://gateway.example/v1`、`https://gateway.example` 会补全为 `.../v1/chat/completions`，带其它路径前缀时补 `/chat/completions`；已有的 `/chat/completions` 完整地址保持不变。
+- Responses（`style: responses`）：`https://gateway.example/v1`、`https://gateway.example` 会补全为 `.../v1/responses`，带其它路径前缀时补 `/responses`；已有的 `/responses` 完整地址保持不变。
+- Anthropic（`style: anthropic`）：`https://gateway.example/`、`https://gateway.example/v1` 会补全为 `.../v1/messages`，带其它路径前缀时补 `/v1/messages`；已有的 `/messages` 完整地址保持不变。
+
+使用服务根地址且 URL 中没有协议特征时，`auto` 无法判断应接入哪套协议，需要显式配置 `style`。例如填网关的根地址接入 Anthropic 时要设 `style: anthropic`，接入 Responses 时要设 `style: responses`。
+
+Responses 请求默认以 `store: false` 发送，Paw 每次携带完整历史，并把服务端返回的 reasoning/output 条目不透明地随会话保存和回放；终端展示的思考正文不替代这些原始条目。历史编辑或删除后，相关旧输出条目会被丢弃，由模型按当前历史重新生成。
 
 `temperature`、`max_tokens`、`extra_body` 都是请求默认值，`extra_body` 是原样并入请求体的厂商私有字段。服务端报告 usage 时，token 估算会按真实用量校准。
 
@@ -77,11 +93,11 @@ api:
 
 - `levels` 的键是 Paw 中的档位名（忽略大小写和首尾空白，不能包含空白字符，`auto` 是保留名），值是实际发给接口的原始取值。合法取值取决于当前模型和接口，Paw 只检查本地配置结构，不推断厂商是否支持某个取值。
 - `default` 可选，必须是 `levels` 里的档位名。省略 `default` 时，未切换档位的新会话不发送强度参数；整个 `api.effort` 不配置时也不发送，`/effort` 会提示尚未配置。
-- OpenAI / Azure 协议把档位值放入请求体的 `reasoning_effort`，Anthropic 协议放入 `output_config.effort`。档位值会覆盖 `extra_body` 里的同名字段；如果接口还有优先级更高的思考开关（例如 DeepSeek 的 `thinking.type`），不要同时在 `extra_body` 里设置它，否则 `/effort` 可能不生效。
+- Chat Completions 协议把档位值放入请求体的 `reasoning_effort`，Responses 协议放入 `reasoning.effort`，Anthropic 协议放入 `output_config.effort`。档位值会覆盖 `extra_body` 里的同名字段；如果接口还有优先级更高的思考开关（例如 DeepSeek 的 `thinking.type`），不要同时在 `extra_body` 里设置它，否则 `/effort` 可能不生效。
 - 档位只作用于主对话请求（包括同一轮里的工具调用），不影响压缩摘要、网页摘要和上下文分支等辅助请求。
 - 档位和 `api.max_tokens` 相互独立：思考 token 也计入输出上限，高强度档位可能需要同时调大 `max_tokens`。`show_reasoning` 只影响思考在终端里的展示方式，和档位无关。
 
-默认只在单行显示思考状态：思考期间星标旋转并显示 `Thinking…`，结束后收起为 `✻ Thought for 2s`，不显示思考正文。把 `api.show_reasoning` 设为 `true` 才会逐字显示思考内容；该开关只影响终端显示，不改变请求参数或模型实际进行的思考。实际展示过的思考随助手语块保存，恢复或重绘时按当时的折叠或展开样式还原，但不进入后续模型上下文。
+默认只在单行显示思考状态：思考期间星标旋转并显示 `Thinking…`，结束后收起为 `✻ Thought for 2s`，不显示思考正文。把 `api.show_reasoning` 设为 `true` 才会逐字显示思考内容；该开关只影响终端显示，不改变请求参数或模型实际进行的思考。实际展示过的思考随助手语块保存，恢复或重绘时按当时的折叠或展开样式还原；普通协议不会把它作为对话消息再次发送，Responses 回放的是服务端返回的原始 output 条目。
 
 `/effort` 查看当前档位、来源和可选档位；`/effort <档位名>` 切换当前会话使用的档位；`/effort auto` 清除会话选择，回到配置默认值（没有默认值时即接口默认）。切换自动随会话保存，恢复会话时沿用；`/new` 和 `/clear` 开始的新会话使用配置默认值。如果会话保存的档位已从当前配置中删除，恢复时会提示，并改用配置默认值或接口默认值。
 
@@ -238,7 +254,7 @@ modes:
 paw.py                 终端入口、主循环、命令与会话接线
 ui.py                  终端界面、输出格式、推理内容和历史重绘
 call.py                兼容旧接口的模型调用门面
-core/providers/        OpenAI、Anthropic、Azure 协议适配
+core/providers/        Chat Completions、Responses、Anthropic Messages 协议适配
 core/llm.py            模型调用入口、参数组装与 usage 校准
 core/tokens.py         中英文 token 估算与校准
 config_utils.py        配置读取辅助（密钥来源解析）
@@ -272,5 +288,5 @@ tests/                 单元测试与回环模型服务集成测试
 ## 已知边界
 
 - Anthropic 适配当前处理文本消息、`tool_use` 和 `tool_result`，不包含图片/多模态内容块。
-- 模型的推理内容只在终端中显示，不写入会话上下文。
+- 终端展示的思考正文只作为展示元数据保存，不会通过普通消息进入上下文；Responses 协议会原样回放服务端返回的推理 output 条目，其中可能包含不透明加密内容。
 - 流式输出中途失败时，当前门面会返回明确错误；尚未保存的已输出片段不会补成完整回复。

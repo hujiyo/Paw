@@ -24,7 +24,8 @@ __all__ = ["LLMConfig", "LLMResponse", "LLMClient", "LLMError", "Usage"]
 class LLMConfig:
     """LLM 配置。
 
-    style 取 "auto" 时按 api_url 推断协议（openai / anthropic / azure）。
+    api_url 可为完整的对话端点，也可为服务根地址或版本根地址，由协议适配器补全。
+    style 取 "auto" 时按 api_url 推断协议（openai / responses / anthropic）。
     temperature、max_tokens、extra_body 是单次调用未指定时的默认值。
     """
 
@@ -49,6 +50,7 @@ class LLMResponse:
     reasoning: Optional[str] = None
     usage: Optional[Usage] = None
     error_kind: Optional[str] = None
+    provider_items: Optional[List[Dict[str, Any]]] = field(default=None, repr=False)
 
     @property
     def is_error(self) -> bool:
@@ -198,6 +200,7 @@ class LLMClient:
             tool_calls=tool_calls,
             finish_reason=result.finish_reason or "stop",
             raw=result.raw,
+            provider_items=list(result.provider_items) if result.provider_items else None,
             reasoning=result.reasoning,
             usage=result.usage,
         )

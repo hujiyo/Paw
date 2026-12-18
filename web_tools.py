@@ -26,7 +26,14 @@ class WebTools:
     """
     Web 工具类 - 提供搜索和网页阅读功能
     """
-    def __init__(self, config: dict, api_url: str, model_getter, api_key: Optional[str] = None):
+    def __init__(
+        self,
+        config: dict,
+        api_url: str,
+        model_getter,
+        api_key: Optional[str] = None,
+        api_style: str = "auto",
+    ):
         """
         初始化 Web 工具
         
@@ -35,11 +42,13 @@ class WebTools:
             api_url: API 地址（用于生成摘要）
             model_getter: 获取当前模型名称的函数（动态获取）
             api_key: API 密钥
+            api_style: 接口协议（auto / openai / responses / anthropic）
         """
         self.config = config or {}
         self.api_url = api_url
         self._model_getter = model_getter  # 动态获取模型
         self.api_key = api_key
+        self.api_style = api_style
         
         # 配置项
         self.search_engine = self.config.get('search_engine', 'duckduckgo')
@@ -407,7 +416,8 @@ class WebTools:
                 api_url=self.api_url,
                 model=self.model,
                 api_key=self.api_key,
-                timeout=15
+                timeout=15,
+                style=self.api_style,
             ))
             
             messages = [

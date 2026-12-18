@@ -72,6 +72,9 @@ class ChatResult:
     usage: Usage = field(default_factory=Usage)
     # 非流式响应的原始 JSON，供兼容门面透传；流式响应没有整体原始对象
     raw: Optional[Dict[str, Any]] = field(default=None, repr=False)
+    # Responses 风格的原始 output 条目；其中的 reasoning 可能是不透明的，
+    # 无状态续跑必须原样回放，不能由普通消息重新拼出来。
+    provider_items: List[Dict[str, Any]] = field(default_factory=list)
 
     @property
     def truncated(self) -> bool:
@@ -329,11 +332,26 @@ def base_url(url: str) -> str:
     """
     parts = urlsplit(url or "")
     path = parts.path.rstrip("/")
-    for suffix in ("/chat/completions", "/messages", "/completions"):
+    for suffix in ("/chat/completions", "/responses", "/messages", "/completions"):
         if path.endswith(suffix):
             path = path[: -len(suffix)]
             break
     return urlunsplit((parts.scheme, parts.netloc, path, "", "")).rstrip("/")
+
+
+def openai_endpoint(url: str, endpoint: str) -> str:
+    """把 OpenAI 风格的服务根地址或版本根地址补全为具体端点。"""
+    parts = urlsplit((url or "").strip())
+    path = parts.path.rstrip("/")
+    if path.endswith(endpoint):
+        resolved = path
+    elif not path:
+        resolved = f"/v1{endpoint}"
+    else:
+        resolved = f"{path}{endpoint}"
+    return urlunsplit(
+        (parts.scheme, parts.netloc, resolved, parts.query, parts.fragment)
+    )
 
 
 CONTEXT_OVERFLOW_HINTS = (

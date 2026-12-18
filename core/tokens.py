@@ -69,6 +69,10 @@ def count_json(value: Any) -> int:
 def count_messages(messages: List[Dict[str, Any]]) -> int:
     total = 0
     for message in messages:
+        provider_items = message.get("_provider_items")
+        if isinstance(provider_items, list) and provider_items:
+            total += count_json(provider_items)
+            continue
         content = message.get("content")
         if isinstance(content, str):
             total += count_text(content)
@@ -86,6 +90,12 @@ def count_messages_raw(messages: List[Dict[str, Any]]) -> int:
     """
     total = 0
     for message in messages:
+        provider_items = message.get("_provider_items")
+        if isinstance(provider_items, list) and provider_items:
+            total += DEFAULT_COUNTER.raw(
+                json.dumps(provider_items, ensure_ascii=False)
+            )
+            continue
         content = message.get("content")
         if isinstance(content, str):
             total += DEFAULT_COUNTER.raw(content)

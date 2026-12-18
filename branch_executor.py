@@ -27,6 +27,7 @@ class BranchExecutorConfig:
     api_key: Optional[str] = None
     max_iterations: int = 10  # 最大迭代次数
     temperature: float = 0.3  # 较低温度，更精确的编辑
+    style: str = "auto"
 
 
 class BranchExecutor:
@@ -109,7 +110,8 @@ class BranchExecutor:
         llm = LLMClient(LLMConfig(
             api_url=self.config.api_url,
             model=self.config.model,
-            api_key=self.config.api_key
+            api_key=self.config.api_key,
+            style=self.config.style,
         ))
         
         response = await llm.chat(
@@ -121,11 +123,14 @@ class BranchExecutor:
             stream=False  # 分支执行不需要流式
         )
         
-        return {
+        result = {
             "content": response.content,
             "tool_calls": response.tool_calls,
-            "finish_reason": response.finish_reason
+            "finish_reason": response.finish_reason,
         }
+        if response.provider_items:
+            result["provider_items"] = response.provider_items
+        return result
     
     # ==================== 主执行流程 ====================
     
@@ -186,9 +191,13 @@ class BranchExecutor:
                 if content:
                     self._log(f"LLM: {content[:100]}...")
                 # 使用 chunk_manager 的标准方法添加，包含 tool_calls
+                metadata = {}
+                if response.get("provider_items"):
+                    metadata["provider_items"] = response["provider_items"]
                 self.branch.branch_chunk_manager.add_assistant_response(
                     content or "",
-                    tool_calls=tool_calls
+                    tool_calls=tool_calls,
+                    metadata=metadata,
                 )
             
             # 处理工具调用
@@ -270,7 +279,8 @@ class AutoContextManager:
                  api_key: Optional[str] = None,
                  ui_callback: Optional[Callable[[str], None]] = None,
                  token_threshold: float = 0.7,
-                 turn_threshold: int = 20):
+                 turn_threshold: int = 20,
+                 api_style: str = "auto"):
         """
         初始化自动上下文管理器
         
@@ -280,6 +290,7 @@ class AutoContextManager:
             api_url: API地址
             model: 模型名称
             api_key: API密钥
+            api_style: 接口协议
             ui_callback: UI回调
             token_threshold: Token使用率阈值
             turn_threshold: 对话轮数阈值
@@ -294,7 +305,8 @@ class AutoContextManager:
         self.executor_config = BranchExecutorConfig(
             api_url=api_url,
             model=model,
-            api_key=api_key
+            api_key=api_key,
+            style=api_style,
         )
         
         self.ui_callback = ui_callback or print

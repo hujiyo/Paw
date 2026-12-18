@@ -13,6 +13,7 @@ ChatRequest / ChatResult：
 
 import json
 from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlsplit, urlunsplit
 
 from core.providers.base import (
     DEFAULT_TIMEOUT,
@@ -33,9 +34,25 @@ class AnthropicProvider(Provider):
     supports_reasoning = True
 
     def __init__(self, url: str, key: str, extra_body: Optional[Dict[str, Any]] = None):
-        super().__init__(url, key, extra_body)
-        if not self.url:
-            self.url = "https://api.anthropic.com/v1/messages"
+        normalized = self._normalize_url(url) if url else "https://api.anthropic.com/v1/messages"
+        super().__init__(normalized, key, extra_body)
+
+    @staticmethod
+    def _normalize_url(url: str) -> str:
+        """把服务根地址或版本根地址补全为 Messages 端点。"""
+        parts = urlsplit(url.strip())
+        path = parts.path.rstrip("/")
+        if path.endswith("/messages"):
+            resolved = path
+        elif not path:
+            resolved = "/v1/messages"
+        elif path.endswith("/v1"):
+            resolved = f"{path}/messages"
+        else:
+            resolved = f"{path}/v1/messages"
+        return urlunsplit(
+            (parts.scheme, parts.netloc, resolved, parts.query, parts.fragment)
+        )
 
     def _headers(self) -> Dict[str, str]:
         headers = {

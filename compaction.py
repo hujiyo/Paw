@@ -51,7 +51,9 @@ def build_compaction_request(
     for message in conversation:
         if message.get("role") == "system":
             continue
-        request.append(dict(message))
+        request.append({
+            key: value for key, value in message.items() if not key.startswith("_")
+        })
 
     instruction = COMPACTION_INSTRUCTION
     if instructions and instructions.strip():

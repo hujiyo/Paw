@@ -365,6 +365,33 @@ class ChunkManager:
             self._remove_chunk_by_tool_call_id(tool_call_id)
         self._recalculate_tokens()
     
+    @staticmethod
+    def _prune_provider_items(chunk: 'Chunk', removed_call_ids):
+        """移除与已删工具调用对应的 Responses 输出条目。"""
+        if not removed_call_ids:
+            return
+        items = chunk.metadata.get("provider_items")
+        if not isinstance(items, list):
+            return
+        filtered = [
+            item for item in items
+            if not (
+                isinstance(item, dict)
+                and item.get("type") == "function_call"
+                and str(item.get("call_id") or "") in removed_call_ids
+            )
+        ]
+        if filtered:
+            chunk.metadata["provider_items"] = filtered
+        else:
+            chunk.metadata.pop("provider_items", None)
+
+    def _invalidate_provider_items_from(self, index: int) -> None:
+        """历史内容被编辑后，不再回放由旧历史生成的 Responses 条目。"""
+        for chunk in self.chunks[max(index, 0):]:
+            if chunk.chunk_type == ChunkType.ASSISTANT:
+                chunk.metadata.pop("provider_items", None)
+
     def _remove_tool_call_by_id(self, tool_call_id: str):
         """
         从 assistant 消息中移除指定的 tool_call
@@ -380,6 +407,7 @@ class ChunkManager:
                 new_tool_calls = [tc for tc in tool_calls if tc.get('id') != tool_call_id]
                 
                 if len(new_tool_calls) < len(tool_calls):
+                    self._prune_provider_items(chunk, {str(tool_call_id)})
                     # 找到了，更新或删除
                     if len(new_tool_calls) == 0 and not chunk.content:
                         # tool_calls 为空且无文本内容，删除整个 assistant chunk
@@ -454,6 +482,10 @@ class ChunkManager:
                 # 添加tool_calls（如果有）
                 if 'tool_calls' in chunk.metadata:
                     msg['tool_calls'] = chunk.metadata['tool_calls']
+                if chunk.metadata.get("provider_items"):
+                    msg["_provider_items"] = copy.deepcopy(
+                        chunk.metadata["provider_items"]
+                    )
                 messages.append(msg)
             
             # 工具结果
@@ -722,6 +754,7 @@ class ChunkManager:
             
             # 删除语块
             self.chunks.pop(index)
+            self._invalidate_provider_items_from(index)
             if tool_call_ids:
                 self.chunks = [
                     c for i, c in enumerate(self.chunks)
@@ -782,6 +815,8 @@ class ChunkManager:
             if boundary != -1 and index < boundary:
                 return False
             
+            # 历史前缀已经改变，旧的 Responses 推理/消息条目不能再回放。
+            self._invalidate_provider_items_from(index)
             # 更新内容和 token 数
             chunk.content = new_content
             chunk.tokens = 0

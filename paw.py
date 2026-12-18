@@ -136,7 +136,8 @@ class Paw:
             config=config.get('web', {}),
             api_url=self.api_url,
             model_getter=lambda: self.model,  # 动态获取当前模型
-            api_key=self.api_key
+            api_key=self.api_key,
+            api_style=self.api_style,
         )
         register_web_tools(self.web_tools)
         _mark("WebTools 初始化")
@@ -875,7 +876,7 @@ class Paw:
                 "finish_reason": "error"
             }
         
-        return {
+        result = {
             "role": "assistant",
             "content": response.content,
             "tool_calls": response.tool_calls,
@@ -884,6 +885,10 @@ class Paw:
                 reasoning_accumulated or getattr(response, "reasoning", None) or ""
             ),
         }
+        provider_items = getattr(response, "provider_items", None)
+        if provider_items:
+            result["provider_items"] = provider_items
+        return result
     
     def _tool_timeout_for(self, tool_name: str, args: Dict[str, Any]) -> float:
         """为终端轮询工具预留等待预算，避免工具运行时在正常返回前先超时。"""
@@ -971,7 +976,7 @@ class Paw:
     
     def _drop_pending_tool_calls(self, pending_ids: List[str]) -> None:
         """移除尚未完成的工具调用，保留已有结果的调用和中断时的部分回复。"""
-        pending = {call_id for call_id in pending_ids if call_id}
+        pending = {str(call_id) for call_id in pending_ids if call_id}
         if not pending:
             return
         for index, chunk in reversed(self.chunk_manager.get_active_chunks()):
@@ -980,7 +985,8 @@ class Paw:
             calls = chunk.metadata.get("tool_calls")
             if not calls:
                 continue
-            remaining = [tc for tc in calls if tc.get("id") not in pending]
+            remaining = [tc for tc in calls if str(tc.get("id")) not in pending]
+            self.chunk_manager._prune_provider_items(chunk, pending)
             if remaining:
                 chunk.metadata["tool_calls"] = remaining
                 return
@@ -1151,6 +1157,7 @@ class Paw:
                     "reasoning",
                     "reasoning_display",
                     "reasoning_seconds",
+                    "provider_items",
                 )
                 if key in assistant_message
             }
@@ -1486,6 +1493,7 @@ class Paw:
                 model=self.model,
                 api_key=self.api_key,
                 ui_callback=self.ui.print_dim,
+                api_style=self.api_style,
                 token_threshold=0.7,  # 70% token使用率触发
                 turn_threshold=20     # 20轮对话触发
             )

@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""OpenAI 兼容协议适配（含 Azure OpenAI）。
+"""OpenAI Chat Completions 协议适配。
 
 这是当前的事实标准：智谱、DeepSeek、通义、Kimi、MiniMax、豆包、SiliconFlow、
 OpenRouter、Ollama /v1、LM Studio、vLLM 都使用这份报文格式。
@@ -8,7 +8,6 @@ OpenRouter、Ollama /v1、LM Studio、vLLM 都使用这份报文格式。
 
 import json
 from typing import Any, Callable, Dict, List, Optional
-
 from core.providers.base import (
     DEFAULT_TIMEOUT,
     ChatRequest,
@@ -18,6 +17,7 @@ from core.providers.base import (
     RetryWait,
     Usage,
     fetch_models,
+    openai_endpoint,
 )
 
 
@@ -25,8 +25,17 @@ class OpenAIProvider(Provider):
     name = "openai"
 
     def __init__(self, url: str, key: str, extra_body: Optional[Dict[str, Any]] = None):
-        super().__init__(url, key, extra_body)
+        super().__init__(self._normalize_url(url), key, extra_body)
         self.supports_reasoning = True
+
+    @staticmethod
+    def _normalize_url(url: str) -> str:
+        """把服务根地址或版本根地址补全为 Chat Completions 端点。
+
+        完整的 /chat/completions 地址保持不变；只填域名时补 /v1，填了
+        带路径的基地址时只补 /chat/completions。
+        """
+        return openai_endpoint(url, "/chat/completions")
 
     def _headers(self) -> Dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -38,9 +47,13 @@ class OpenAIProvider(Provider):
         return self.url
 
     def build_payload(self, model: str, request: ChatRequest) -> Dict[str, Any]:
+        messages = [
+            {key: value for key, value in message.items() if not key.startswith("_")}
+            for message in request.messages
+        ]
         payload: Dict[str, Any] = {
             "model": model,
-            "messages": request.messages,
+            "messages": messages,
             "temperature": request.temperature,
             self.max_tokens_field: request.max_tokens,
             "stream": request.stream,
@@ -236,47 +249,6 @@ class OpenAIProvider(Provider):
             kind=last.kind,
             status=last.status,
         )
-
-
-class AzureProvider(OpenAIProvider):
-    """Azure OpenAI：/openai/deployments/{deployment}/chat/completions。
-
-    鉴权用 api-key 头，并且必须带 api-version 查询参数。deployment 名就是
-    "模型名"，因此请求体里的 model 字段不参与路由。
-    """
-
-    name = "azure"
-
-    def __init__(self, url: str, key: str, extra_body: Optional[Dict[str, Any]] = None):
-        super().__init__(url, key, extra_body)
-        self.api_version = "2024-10-21"
-
-    def _headers(self) -> Dict[str, str]:
-        headers = {"Content-Type": "application/json"}
-        if self.key:
-            headers["api-key"] = self.key
-        return headers
-
-    def build_payload(self, model: str, request: ChatRequest) -> Dict[str, Any]:
-        payload = super().build_payload(model, request)
-        # Azure 不支持 stream_options，会直接 400
-        payload.pop("stream_options", None)
-        return payload
-
-    def _request_url(self) -> str:
-        if "api-version=" in self.url:
-            return self.url
-        joiner = "&" if "?" in self.url else "?"
-        return f"{self.url}{joiner}api-version={self.api_version}"
-
-    def _endpoint(self) -> str:
-        return self._request_url()
-
-    async def list_models(self, model: str = "") -> List[str]:
-        # Azure 的模型列表是"部署列表"，需要管理面权限，普通 key 取不到。
-        # 返回空列表让上层提示用户手动填写 deployment 名。
-        return []
-
 
 def _parse_usage(raw: Dict[str, Any]) -> Usage:
     if not isinstance(raw, dict):

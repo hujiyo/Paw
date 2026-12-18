@@ -15,14 +15,15 @@ from core.providers.base import (
     Provider,
     Usage,
 )
-from core.providers.openai import AzureProvider, OpenAIProvider
+from core.providers.openai import OpenAIProvider
+from core.providers.responses import ResponsesProvider
 
 __all__ = [
     "build_provider",
     "detect_style",
     "AnthropicProvider",
-    "AzureProvider",
     "OpenAIProvider",
+    "ResponsesProvider",
     "ChatRequest",
     "ChatResult",
     "LLMError",
@@ -35,16 +36,10 @@ def detect_style(url: str) -> str:
     lowered = (url or "").strip().lower()
     parts = urlsplit(lowered)
     path = parts.path.rstrip("/")
-    host = parts.hostname or ""
     if "anthropic" in lowered or path.endswith("/messages"):
         return "anthropic"
-    azure_host = (
-        "openai.azure.com" in lowered
-        or host.endswith(".cognitiveservices.azure.com")
-        or host.endswith(".services.ai.azure.com")
-    )
-    if azure_host or "/deployments/" in path:
-        return "azure"
+    if path.endswith("/responses"):
+        return "responses"
     return "openai"
 
 
@@ -59,8 +54,8 @@ def build_provider(
         resolved = detect_style(url)
     if resolved == "anthropic":
         return AnthropicProvider(url, key, extra_body)
-    if resolved == "azure":
-        return AzureProvider(url, key, extra_body)
+    if resolved == "responses":
+        return ResponsesProvider(url, key, extra_body)
     if resolved != "openai":
         raise ValueError(f"未知的接口协议: {style}")
     return OpenAIProvider(url, key, extra_body)
