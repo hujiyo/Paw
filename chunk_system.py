@@ -444,6 +444,9 @@ class ChunkManager:
             
             # AI回复（可能包含tool_calls）
             elif chunk.chunk_type == ChunkType.ASSISTANT:
+                if not chunk.content and not chunk.metadata.get("tool_calls"):
+                    # 空回复只用于标记本轮正常结束，不发送空 assistant 消息。
+                    continue
                 msg = {
                     "role": "assistant",
                     "content": chunk.content if chunk.content else None

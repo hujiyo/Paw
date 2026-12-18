@@ -11,7 +11,7 @@ from pathlib import Path
 
 import yaml
 
-from chunk_system import ChunkType
+from chunk_system import ChunkManager, ChunkType
 from session_store import SessionStore
 from tests.fake_llm_server import FakeLLMServer
 
@@ -986,19 +986,33 @@ class CliHarnessE2ETests(unittest.TestCase):
             "compact_summary", [chunk["type"] for chunk in record.chunks]
         )
 
-    def test_retry_and_new_session(self):
+    def test_retry_without_failed_request_does_not_regenerate(self):
+        (self.work / "note.txt").write_text("hello from note", encoding="utf-8")
         turns = [
+            {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "call_read_done",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": '{"file_path":"note.txt"}',
+                        },
+                    }
+                ]
+            },
             {"content": "first answer"},
-            {"content": "retry answer"},
         ]
         with FakeLLMServer(turns) as server:
             proc, out, err = self.run_cli(
                 server,
-                "first question\n/retry\n/new\n/sessions\n/exit\n",
+                "first question\n/retry\n/retry 0\n/new\n/sessions\n/exit\n",
             )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
             self.assertIn("first answer", out)
-            self.assertIn("retry answer", out)
+            self.assertIn("[重试] 没有待重试的模型请求", out)
+            self.assertIn("用法: /retry", out)
             self.assertIn("[会话] 已开始新会话", out)
 
             chats = [r for r in server.requests if "tools" in r["body"]]
@@ -1012,21 +1026,466 @@ class CliHarnessE2ETests(unittest.TestCase):
                 {"role": "user", "content": "first question"},
             )
 
-            retry_msgs = chats[1]["body"]["messages"]
-            self.assertEqual(
-                user_prompts(retry_msgs)[-1],
-                {"role": "user", "content": "first question"},
-            )
-            self.assertTrue(is_reminder(retry_msgs[-1]))
-            self.assertNotIn("first answer", str(retry_msgs))
-
         store = self.session_store()
         sessions = store.list_sessions()
         self.assertEqual(len(sessions), 1)
         record = store.load(sessions[0]["session_id"])
         contents = [chunk["content"] for chunk in record.chunks]
-        self.assertFalse(any("first answer" in text for text in contents))
-        self.assertTrue(any("retry answer" in text for text in contents))
+        self.assertTrue(any("first answer" in text for text in contents))
+
+    def test_empty_input_is_ignored(self):
+        turns = [
+            {"content": "first answer"},
+            {"content": "second answer"},
+        ]
+        with FakeLLMServer(turns) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "\n   \nfirst question\n\n \nsecond question\n\n/exit\n",
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertEqual(len(server.requests), 2)
+            self.assertEqual(
+                user_prompts(server.requests[0]["body"]["messages"]),
+                [{"role": "user", "content": "first question"}],
+            )
+            self.assertEqual(
+                user_prompts(server.requests[1]["body"]["messages"]),
+                [
+                    {"role": "user", "content": "first question"},
+                    {"role": "user", "content": "second question"},
+                ],
+            )
+
+        sessions = self.session_store().list_sessions()
+        self.assertEqual(len(sessions), 1)
+        record = self.session_store().load(sessions[0]["session_id"])
+        user_contents = [
+            chunk["content"] for chunk in record.chunks if chunk["type"] == "user"
+        ]
+        self.assertEqual(user_contents, ["first question", "second question"])
+
+    def test_retry_resumes_failed_request_without_rewinding_turn(self):
+        (self.work / "note.txt").write_text("hello from note", encoding="utf-8")
+        turns = [
+            {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "call_read_retry",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": '{"file_path":"note.txt"}',
+                        },
+                    }
+                ]
+            },
+            {"status": 400, "content": "bad request"},
+            {"content": "续跑成功"},
+        ]
+        with FakeLLMServer(turns) as server:
+            proc, out, err = self.run_cli(server, "读取便签\n/retry\n/exit\n")
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("续跑成功", out)
+            self.assertEqual(len(server.requests), 3)
+
+            failed_request = server.requests[1]["body"]
+            retry_request = server.requests[2]["body"]
+            self.assertEqual(retry_request["messages"], failed_request["messages"])
+            self.assertEqual(
+                user_prompts(retry_request["messages"]),
+                [{"role": "user", "content": "读取便签"}],
+            )
+            self.assertTrue(
+                any(
+                    message.get("role") == "tool"
+                    and "hello from note" in str(message.get("content"))
+                    for message in retry_request["messages"]
+                )
+            )
+
+        sessions = self.session_store().list_sessions()
+        self.assertEqual(len(sessions), 1)
+        record = self.session_store().load(sessions[0]["session_id"])
+        types = [chunk["type"] for chunk in record.chunks]
+        self.assertEqual(types.count("user"), 1)
+        self.assertEqual(types.count("tool_result"), 1)
+        self.assertEqual(types.count("assistant"), 2)
+
+    def test_new_user_input_clears_pending_retry(self):
+        turns = [
+            {"status": 400, "content": "bad request"},
+            {"content": "second answer"},
+        ]
+        with FakeLLMServer(turns) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "first question\nsecond question\n/retry\n/exit\n",
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("second answer", out)
+            self.assertIn("[重试] 没有待重试的模型请求", out)
+            self.assertEqual(len(server.requests), 2)
+            self.assertEqual(
+                user_prompts(server.requests[1]["body"]["messages"]),
+                [
+                    {"role": "user", "content": "first question"},
+                    {"role": "user", "content": "second question"},
+                ],
+            )
+
+    def test_mode_switch_does_not_discard_unfinished_loop(self):
+        (self.work / "note.txt").write_text("hello from note", encoding="utf-8")
+        modes = {"coding": {"prompt": "MODE_PROMPT_AFTER_SWITCH"}}
+        turns = [
+            {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "call_read_mode_switch",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": '{"file_path":"note.txt"}',
+                        },
+                    }
+                ]
+            },
+            {"status": 400, "content": "bad request"},
+            {"content": "切换模式后继续完成"},
+        ]
+        with FakeLLMServer(turns) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "读取便签\n/mode coding\n/retry\n/exit\n",
+                modes=modes,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("MODE_PROMPT_AFTER_SWITCH", system_text(server.requests[2]))
+            self.assertIn("切换模式后继续完成", out)
+            self.assertEqual(len(server.requests), 3)
+            retry_request = server.requests[2]["body"]
+            self.assertEqual(
+                user_prompts(retry_request["messages"]),
+                [{"role": "user", "content": "读取便签"}],
+            )
+            self.assertTrue(
+                any(
+                    message.get("role") == "tool"
+                    and "hello from note" in str(message.get("content"))
+                    for message in retry_request["messages"]
+                )
+            )
+
+    def test_retry_survives_process_restart_with_unfinished_request(self):
+        (self.work / "note.txt").write_text("hello from note", encoding="utf-8")
+        turns = [
+            {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "call_read_restart",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": '{"file_path":"note.txt"}',
+                        },
+                    }
+                ]
+            },
+            {"status": 400, "content": "bad request"},
+            {"content": "恢复后续跑成功"},
+        ]
+        with FakeLLMServer(turns) as server:
+            proc, out, err = self.run_cli(server, "读取便签\n/exit\n")
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertEqual(len(server.requests), 2)
+
+            proc, out, err = self.run_cli(
+                server, "/retry\n/exit\n", args=("--resume",)
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("恢复后续跑成功", out)
+            self.assertEqual(len(server.requests), 3)
+            failed_request = server.requests[1]["body"]
+            retry_request = server.requests[2]["body"]
+            self.assertEqual(
+                retry_request["messages"], failed_request["messages"]
+            )
+            self.assertEqual(
+                user_prompts(retry_request["messages"]),
+                [{"role": "user", "content": "读取便签"}],
+            )
+            self.assertTrue(
+                any(
+                    message.get("role") == "tool"
+                    and "hello from note" in str(message.get("content"))
+                    for message in retry_request["messages"]
+                )
+            )
+
+    def test_saved_tool_result_session_can_be_retried_after_resume(self):
+        manager = ChunkManager(max_tokens=64000)
+        manager.add_system_prompt("旧会话系统提示")
+        manager.add_user_input("旧问题")
+        manager.add_assistant_response(
+            "先看看项目状态",
+            tool_calls=[
+                {
+                    "id": "call_old",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                }
+            ],
+        )
+        manager.add_tool_result(
+            "旧结果", tool_call_id="call_old", tool_name="read_file"
+        )
+        store = self.session_store()
+        meta = store.save(
+            manager,
+            workspace_dir=str(self.work),
+            model="fake-model",
+        )
+        session_id = meta["session_id"]
+
+        with FakeLLMServer([{"content": "旧会话继续完成"}]) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "/retry\n/exit\n",
+                args=("--resume", session_id),
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("旧会话继续完成", out)
+            self.assertEqual(len(server.requests), 1)
+            request = server.requests[0]["body"]
+            self.assertEqual(
+                user_prompts(request["messages"]),
+                [{"role": "user", "content": "旧问题"}],
+            )
+            self.assertTrue(
+                any(
+                    message.get("role") == "tool"
+                    and message.get("content") == "旧结果"
+                    for message in request["messages"]
+                )
+            )
+
+        record = self.session_store().load(session_id)
+        self.assertEqual(
+            [
+                chunk["content"]
+                for chunk in record.chunks
+                if chunk["type"] == "assistant"
+            ],
+            ["先看看项目状态", "旧会话继续完成"],
+        )
+
+    def test_completed_session_has_no_retry_after_resume(self):
+        with FakeLLMServer([{"content": "完成"}]) as server:
+            proc, out, err = self.run_cli(server, "问题\n/exit\n")
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            record = self.session_store().load(
+                self.session_store().list_sessions()[0]["session_id"]
+            )
+            self.assertTrue(record.chunks)
+
+            proc, out, err = self.run_cli(
+                server, "/retry\n/exit\n", args=("--resume",)
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("[重试] 没有待重试的模型请求", out)
+            self.assertEqual(len(server.requests), 1)
+
+    def test_resumed_session_discards_interrupted_partial_reply_on_retry(self):
+        manager = ChunkManager(max_tokens=64000)
+        manager.add_system_prompt("旧会话系统提示")
+        manager.add_user_input("旧问题")
+        manager.add_assistant_response(
+            "半截回复", metadata={"interrupted": True}
+        )
+        store = self.session_store()
+        meta = store.save(
+            manager,
+            workspace_dir=str(self.work),
+            model="fake-model",
+        )
+        session_id = meta["session_id"]
+
+        with FakeLLMServer([{"content": "重试后的完整回答"}]) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "/retry\n/exit\n",
+                args=("--resume", session_id),
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("重试后的完整回答", out)
+            self.assertEqual(len(server.requests), 1)
+            request = server.requests[0]["body"]
+            self.assertNotIn("半截回复", json.dumps(request["messages"], ensure_ascii=False))
+            self.assertEqual(
+                user_prompts(request["messages"]),
+                [{"role": "user", "content": "旧问题"}],
+            )
+
+        record = self.session_store().load(session_id)
+        self.assertEqual(
+            [
+                chunk["content"]
+                for chunk in record.chunks
+                if chunk["type"] == "assistant"
+            ],
+            ["重试后的完整回答"],
+        )
+
+    def test_resumed_unexecuted_tool_calls_replay_request_without_partial(self):
+        manager = ChunkManager(max_tokens=64000)
+        manager.add_system_prompt("旧会话系统提示")
+        manager.add_user_input("旧问题")
+        manager.add_assistant_response(
+            "准备调用工具",
+            tool_calls=[
+                {
+                    "id": "call_unexecuted",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                }
+            ],
+        )
+        store = self.session_store()
+        meta = store.save(
+            manager,
+            workspace_dir=str(self.work),
+            model="fake-model",
+        )
+        session_id = meta["session_id"]
+
+        with FakeLLMServer([{"content": "重新完成回答"}]) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "/retry\n/exit\n",
+                args=("--resume", session_id),
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("重新完成回答", out)
+            self.assertEqual(len(server.requests), 1)
+            request = server.requests[0]["body"]
+            serialized = json.dumps(request["messages"], ensure_ascii=False)
+            self.assertNotIn("call_unexecuted", serialized)
+            self.assertNotIn("准备调用工具", serialized)
+            self.assertEqual(
+                user_prompts(request["messages"]),
+                [{"role": "user", "content": "旧问题"}],
+            )
+
+        record = self.session_store().load(session_id)
+        self.assertEqual(
+            [
+                chunk["content"]
+                for chunk in record.chunks
+                if chunk["type"] == "assistant"
+            ],
+            ["重新完成回答"],
+        )
+
+    def test_resumed_partial_tool_results_keep_completed_calls(self):
+        manager = ChunkManager(max_tokens=64000)
+        manager.add_system_prompt("旧会话系统提示")
+        manager.add_user_input("旧问题")
+        manager.add_assistant_response(
+            None,
+            tool_calls=[
+                {
+                    "id": "call_done",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                },
+                {
+                    "id": "call_missing",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                },
+            ],
+        )
+        manager.add_tool_result(
+            "第一步结果", tool_call_id="call_done", tool_name="read_file"
+        )
+        store = self.session_store()
+        meta = store.save(
+            manager,
+            workspace_dir=str(self.work),
+            model="fake-model",
+        )
+        session_id = meta["session_id"]
+
+        with FakeLLMServer([{"content": "继续完成"}]) as server:
+            proc, out, err = self.run_cli(
+                server,
+                "/retry\n/exit\n",
+                args=("--resume", session_id),
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("继续完成", out)
+            self.assertEqual(len(server.requests), 1)
+            messages = server.requests[0]["body"]["messages"]
+            self.assertNotIn("call_missing", json.dumps(messages, ensure_ascii=False))
+            assistant_tool_calls = [
+                call
+                for message in messages
+                if message.get("role") == "assistant"
+                for call in message.get("tool_calls") or []
+            ]
+            self.assertEqual(
+                [call["id"] for call in assistant_tool_calls], ["call_done"]
+            )
+            self.assertTrue(
+                any(
+                    message.get("role") == "tool"
+                    and message.get("content") == "第一步结果"
+                    for message in messages
+                )
+            )
+
+        record = self.session_store().load(session_id)
+        assistant_messages = [
+            chunk
+            for chunk in record.chunks
+            if chunk["type"] == "assistant"
+        ]
+        self.assertEqual(len(assistant_messages), 2)
+        self.assertEqual(
+            [
+                call["id"]
+                for call in assistant_messages[0].get("metadata", {}).get(
+                    "tool_calls", []
+                )
+            ],
+            ["call_done"],
+        )
+
+    def test_empty_final_response_is_not_retryable_after_resume(self):
+        with FakeLLMServer([{"content": ""}]) as server:
+            proc, out, err = self.run_cli(server, "问题\n/exit\n")
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("LLM 无响应", out)
+            store = self.session_store()
+            record = store.load(store.list_sessions()[0]["session_id"])
+            assistant_chunks = [
+                chunk for chunk in record.chunks if chunk["type"] == "assistant"
+            ]
+            self.assertEqual(
+                [chunk["content"] for chunk in assistant_chunks],
+                [""],
+            )
+            self.assertTrue(assistant_chunks[0]["metadata"].get("empty_completion"))
+
+            proc, out, err = self.run_cli(
+                server, "/retry\n/exit\n", args=("--resume",)
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("[重试] 没有待重试的模型请求", out)
+            self.assertEqual(len(server.requests), 1)
 
     def test_clear_and_new_are_equivalent_aliases(self):
         turns = [
@@ -1171,38 +1630,6 @@ class CliHarnessE2ETests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
             self.assertIn("/ 128k tokens", out)
-
-    def test_empty_input_is_ignored(self):
-        turns = [
-            {"content": "first answer"},
-            {"content": "second answer"},
-        ]
-        with FakeLLMServer(turns) as server:
-            proc, out, err = self.run_cli(
-                server,
-                "\n   \nfirst question\n\n \nsecond question\n\n/exit\n",
-            )
-            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
-            self.assertEqual(len(server.requests), 2)
-            self.assertEqual(
-                user_prompts(server.requests[0]["body"]["messages"]),
-                [{"role": "user", "content": "first question"}],
-            )
-            self.assertEqual(
-                user_prompts(server.requests[1]["body"]["messages"]),
-                [
-                    {"role": "user", "content": "first question"},
-                    {"role": "user", "content": "second question"},
-                ],
-            )
-
-        sessions = self.session_store().list_sessions()
-        self.assertEqual(len(sessions), 1)
-        record = self.session_store().load(sessions[0]["session_id"])
-        user_contents = [
-            chunk["content"] for chunk in record.chunks if chunk["type"] == "user"
-        ]
-        self.assertEqual(user_contents, ["first question", "second question"])
 
     def test_retry_prompt_and_recovery(self):
         turns = [

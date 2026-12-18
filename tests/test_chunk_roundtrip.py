@@ -367,6 +367,22 @@ class ChunkRoundTripTests(unittest.TestCase):
             [{"role": "user", "content": "你好"}],
         )
 
+    def test_empty_assistant_completion_marker_is_not_sent_to_model(self):
+        manager = ChunkManager(max_tokens=4096)
+        manager.add_system_prompt("系统")
+        manager.add_user_input("问题")
+        manager.add_assistant_response(
+            "", metadata={"empty_completion": True}
+        )
+
+        self.assertEqual(
+            manager.get_context_for_llm(),
+            [
+                {"role": "system", "content": "系统"},
+                {"role": "user", "content": "问题"},
+            ],
+        )
+
     def test_from_json_rejects_invalid_data(self):
         ts = "2026-01-02T03:04:05.123456"
         invalid_inputs = [

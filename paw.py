@@ -13,11 +13,12 @@ import asyncio
 import argparse
 import signal
 from pathlib import Path
-from typing import Dict, List, Any, Optional, Tuple
+from typing import Dict, List, Any, Optional
 import re
 import yaml
 import aiohttp
 import time
+from dataclasses import dataclass
 
 # 设置环境为UTF-8（Windows兼容）
 if sys.platform == "win32":
@@ -44,6 +45,14 @@ from mode_prompts import DEFAULT_MODE, build_mode_registry
 from session_store import EmptySessionError, SessionStore, has_valid_user_message
 from tool_runtime import run_tool
 from reminders import ReminderManager
+
+
+@dataclass(frozen=True)
+class _PendingRetry:
+    """从活动上下文推导出的续跑位置。"""
+
+    step: int
+    discard_partial: bool = False
 
 
 class Paw:
@@ -322,6 +331,7 @@ class Paw:
 
         self.chunk_manager = restored
         self.current_session_id = record.session_id
+        self._prune_unfinished_tool_calls()
         self.current_mode = mode
         self.current_effort = self._restore_effort_override(record.effort)
         if record.model:
@@ -858,14 +868,11 @@ class Paw:
         self.ui.print_dim(status_msg)
     
     def _drop_pending_tool_calls(self, pending_ids: List[str]) -> None:
-        """移除尚未完成的工具调用，避免留下没有结果的 tool_calls。"""
+        """移除尚未完成的工具调用，保留已有结果的调用和中断时的部分回复。"""
         pending = {call_id for call_id in pending_ids if call_id}
         if not pending:
             return
-        active_chunks = [
-            chunk for _, chunk in self.chunk_manager.get_active_chunks()
-        ]
-        for chunk in reversed(active_chunks):
+        for index, chunk in reversed(self.chunk_manager.get_active_chunks()):
             if chunk.chunk_type != ChunkType.ASSISTANT:
                 continue
             calls = chunk.metadata.get("tool_calls")
@@ -874,49 +881,131 @@ class Paw:
             remaining = [tc for tc in calls if tc.get("id") not in pending]
             if remaining:
                 chunk.metadata["tool_calls"] = remaining
-            else:
-                chunk.metadata.pop("tool_calls", None)
+                return
+            chunk.metadata.pop("tool_calls", None)
+            if chunk.content:
+                chunk.metadata["interrupted"] = True
+                return
+            self.chunk_manager.chunks.pop(index)
+            self.chunk_manager._recalculate_tokens()
             return
 
-    async def retry_turn(self, turn_index: Optional[int] = None) -> bool:
-        """重试指定用户轮次（从 0 开始），默认最后一轮。"""
-        turns = [
-            (index, chunk)
-            for index, chunk in self.chunk_manager.get_active_chunks()
-            if chunk.chunk_type == ChunkType.USER
-            and chunk.content.strip()
-            and not chunk.content.startswith("[系统")
-        ]
-        if not turns:
-            self.ui.print_dim("[重试] 还没有可重试的用户消息")
-            return False
-        if turn_index is None:
-            position, chunk = turns[-1]
-        else:
-            if turn_index < 0 or turn_index >= len(turns):
-                self.ui.print_error(f"[重试] 轮次超出范围，可用 0..{len(turns) - 1}")
-                return False
-            position, chunk = turns[turn_index]
-        user_text = chunk.content
-        self.chunk_manager.delete_chunks_from(position + 1)
-        self._restore_todo_state()
+    def _discard_interrupted_assistant(self) -> None:
+        """移除未被重试的模型请求留下的部分回复。"""
+        if not self.chunk_manager.chunks:
+            raise RuntimeError("没有可丢弃的中断回复")
+        chunk = self.chunk_manager.chunks[-1]
+        if chunk.chunk_type != ChunkType.ASSISTANT or not chunk.metadata.get(
+            "interrupted"
+        ):
+            raise RuntimeError("待重试的中断回复不在会话末尾")
+        self.chunk_manager.chunks.pop()
+        self.chunk_manager._recalculate_tokens()
         self._persist_session()
-        self.ui.refresh_conversation_history(
-            self.chunk_manager.chunks,
-            self.model,
+
+    def _prune_unfinished_tool_calls(self) -> None:
+        """移除本轮末尾缺少结果的工具调用，保留已有结果的调用。"""
+        active = self.chunk_manager.get_active_chunks()
+        user_positions = [
+            position
+            for position, (_, chunk) in enumerate(active)
+            if chunk.chunk_type == ChunkType.USER
+        ]
+        if not user_positions:
+            return
+        user_position = user_positions[-1]
+        for position in range(len(active) - 1, user_position, -1):
+            chunk = active[position][1]
+            if chunk.chunk_type != ChunkType.ASSISTANT:
+                continue
+            calls = chunk.metadata.get("tool_calls") or []
+            if not calls:
+                continue
+            completed_ids = {
+                result.metadata.get("tool_call_id")
+                for _, result in active[position + 1 :]
+                if result.chunk_type == ChunkType.TOOL_RESULT
+            }
+            pending_ids = [
+                call.get("id")
+                for call in calls
+                if call.get("id") not in completed_ids
+            ]
+            if pending_ids:
+                self._drop_pending_tool_calls(pending_ids)
+            return
+
+    def _infer_pending_retry(self) -> Optional[_PendingRetry]:
+        """按活动上下文末尾重建旧会话未完成循环的续跑位置。"""
+        self._prune_unfinished_tool_calls()
+        active = [
+            (position, chunk)
+            for position, chunk in self.chunk_manager.get_active_chunks()
+            if chunk.chunk_type != ChunkType.SYSTEM
+        ]
+        user_positions = [
+            position
+            for position, (_, chunk) in enumerate(active)
+            if chunk.chunk_type == ChunkType.USER
+        ]
+        if not user_positions:
+            return None
+        turn = active[user_positions[-1] :]
+        visible_types = {
+            ChunkType.ASSISTANT,
+            ChunkType.TOOL_RESULT,
+            ChunkType.USER,
+            ChunkType.REMINDER,
+            ChunkType.COMPACT,
+        }
+        last = next(
+            (
+                chunk
+                for _, chunk in reversed(turn)
+                if chunk.chunk_type in visible_types
+            ),
+            None,
         )
-        await self.process_input(user_text, add_user=False)
+        if last is None or last.chunk_type == ChunkType.COMPACT:
+            return None
+        assistant_count = sum(
+            1 for _, chunk in turn if chunk.chunk_type == ChunkType.ASSISTANT
+        )
+        if last.chunk_type == ChunkType.ASSISTANT:
+            if not last.metadata.get("interrupted"):
+                return None
+            return _PendingRetry(
+                step=assistant_count,
+                discard_partial=bool(last.content),
+            )
+        if last.chunk_type in (ChunkType.USER, ChunkType.REMINDER):
+            return _PendingRetry(step=assistant_count + 1)
+        if last.chunk_type == ChunkType.TOOL_RESULT:
+            return _PendingRetry(step=assistant_count + 1)
+        return None
+
+    async def retry_pending_request(self) -> bool:
+        """重试当前 Agent 循环中最近一次中断或失败的模型请求。"""
+        pending = self._infer_pending_retry()
+        if pending is None:
+            self.ui.print_dim("[重试] 没有待重试的模型请求")
+            return False
+        if pending.discard_partial:
+            self._discard_interrupted_assistant()
+        else:
+            self._persist_session()
+        await self._run_agent_loop(step_count=pending.step - 1)
         return True
 
-    async def process_input(self, user_input: str, add_user: bool = True) -> str:
-        """处理用户输入 - 完全符合OpenAI Function Calling标准"""
-        # 0. 添加用户输入
-        if add_user:
-            self.chunk_manager.add_user_input(user_input)
-            self._persist_session()
-        
+    async def process_input(self, user_input: str) -> str:
+        """添加用户输入并运行 Agent 循环，直到得到最终回复或请求失败。"""
+        self.chunk_manager.add_user_input(user_input)
+        self._persist_session()
+        return await self._run_agent_loop()
+
+    async def _run_agent_loop(self, *, step_count: int = 0) -> str:
+        """从现有上下文继续模型请求与工具调用，直到本轮结束或请求失败。"""
         # 主循环（无步数限制）
-        step_count = 0
         final_response = ""
         turn_finish_reason = "stop"
         no_action_count = 0  # 连续无工具调用计数
@@ -953,22 +1042,32 @@ class Paw:
                 self.ui.print_error(content or "模型请求失败")
                 self._persist_session()
                 return ""
-            
-            
-            # 添加assistant消息到chunk_manager
+
+            assistant_metadata = {
+                key: assistant_message[key]
+                for key in (
+                    "reasoning",
+                    "reasoning_display",
+                    "reasoning_seconds",
+                )
+                if key in assistant_message
+            }
+            if turn_finish_reason == "stopped":
+                assistant_metadata["interrupted"] = True
+
+            # 添加assistant消息到chunk_manager；没有内容和工具调用的正常结束
+            # 也留下一个空回复标记，供后续请求与恢复判断本轮已结束。
             if content or tool_calls:
-                assistant_metadata = {
-                    key: assistant_message[key]
-                    for key in (
-                        "reasoning",
-                        "reasoning_display",
-                        "reasoning_seconds",
-                    )
-                    if key in assistant_message
-                }
                 self.chunk_manager.add_assistant_response(
                     content,
                     tool_calls=tool_calls,
+                    metadata=assistant_metadata,
+                )
+                self._persist_session()
+            elif turn_finish_reason != "stopped":
+                assistant_metadata["empty_completion"] = True
+                self.chunk_manager.add_assistant_response(
+                    "",
                     metadata=assistant_metadata,
                 )
                 self._persist_session()
@@ -1462,21 +1561,17 @@ class Paw:
                     self._show_status()
                     continue
 
-                if user_input == '/retry' or user_input.startswith('/retry '):
-                    parts = user_input.split(maxsplit=1)
-                    turn_index: Optional[int] = None
-                    if len(parts) == 2:
-                        try:
-                            turn_index = int(parts[1])
-                        except ValueError:
-                            self.ui.print_error("用法: /retry [轮次序号，从 0 开始]")
-                            continue
+                if user_input == '/retry':
                     self._turn_active = True
                     try:
-                        await self.retry_turn(turn_index)
+                        await self.retry_pending_request()
                     finally:
                         self._turn_active = False
                     self._stop_requested = False
+                    continue
+
+                if user_input.startswith('/retry '):
+                    self.ui.print_dim("用法: /retry")
                     continue
 
                 if user_input.startswith('/'):
