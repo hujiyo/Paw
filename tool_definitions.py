@@ -79,7 +79,7 @@ SCHEMA_EDIT_FILE = {
     "type": "function",
     "function": {
         "name": "edit_file",
-        "description": "Replace an exact string in an existing file. old_string must match exactly once unless replace_all is true.",
+        "description": "Replace an exact string in an existing file. old_string and new_string are raw file text, without read_file's line-number prefix; old_string must match exactly once unless replace_all is true.",
         "parameters": {
             "type": "object",
             "properties": {

@@ -232,6 +232,7 @@ class FileToolTests(unittest.TestCase):
         }
         self.assertIn("PARTIAL notice", functions["read_file"]["description"])
         self.assertIn("already exists", functions["create_file"]["description"])
+        self.assertIn("line-number prefix", functions["edit_file"]["description"])
         self.assertIn("exactly once", functions["edit_file"]["description"])
         self.assertIn("regular expression", functions["grep"]["description"])
         self.assertFalse(hasattr(self.tools, "_file_snapshots"))
