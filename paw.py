@@ -12,7 +12,6 @@ import json
 import asyncio
 import argparse
 import signal
-from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple
 import re
@@ -29,7 +28,7 @@ if sys.platform == "win32":
 
 # 导入核心组件
 from tools import BaseTools
-from chunk_system import ChunkManager, ChunkType, Chunk
+from chunk_system import ChunkManager, ChunkType
 from context_usage import build_context_usage
 from tool_definitions import TOOLS_SCHEMA, register_all_tools, register_web_tools, get_tools_schema
 from web_tools import WebTools
@@ -44,25 +43,7 @@ from effort_config import AUTO_EFFORT, build_effort_settings
 from mode_prompts import DEFAULT_MODE, build_mode_registry
 from session_store import EmptySessionError, SessionStore, has_valid_user_message
 from tool_runtime import run_tool
-
-
-TIME_CONTEXT_REFRESH_SECONDS = 600
-
-
-def _as_naive_local(value: datetime) -> datetime:
-    """把带有偏移的时间换算成本地无偏移时间，便于与 datetime.now() 相减。"""
-    if value.tzinfo is not None:
-        return value.astimezone().replace(tzinfo=None)
-    return value
-
-
-def _format_elapsed(seconds: float) -> str:
-    total = max(0, int(seconds))
-    if total < 60:
-        return f"{total}秒"
-    if total < 3600:
-        return f"{total // 60}分{total % 60}秒"
-    return f"{total // 3600}小时{(total % 3600) // 60}分"
+from reminders import ReminderManager
 
 
 class Paw:
@@ -155,6 +136,7 @@ class Paw:
         # 上下文管理（使用语块系统，传入工具schema）
         self.chunk_manager = ChunkManager(max_tokens=64000, tools_schema=TOOLS_SCHEMA)
         _mark("ChunkManager 初始化")
+        self.reminders = ReminderManager.create_default()
 
         # 会话状态
         import uuid
@@ -599,67 +581,6 @@ class Paw:
             self.chunk_manager.add_system_prompt(prompt)
         return prompt
 
-    def _maybe_add_time_context(self, force: bool = False) -> Optional[Chunk]:
-        """在模型可见上下文末尾追加时间读数，不改写已有前缀。
-
-        新用户回合总会采样一次；工具循环中仅当距上一次读数超过
-        TIME_CONTEXT_REFRESH_SECONDS 时追加。读数写入语块并随会话持久化，
-        恢复会话后原有前缀保持不变。
-        """
-        now = datetime.now()
-        active = [chunk for _, chunk in self.chunk_manager.get_active_chunks()]
-        previous = None
-        last_time_context = None
-        for chunk in reversed(active):
-            if chunk.chunk_type in (ChunkType.SYSTEM, ChunkType.COMPACT):
-                continue
-            if previous is None and chunk.chunk_type in (
-                ChunkType.USER,
-                ChunkType.ASSISTANT,
-                ChunkType.TOOL_RESULT,
-                ChunkType.TIME_CONTEXT,
-            ):
-                previous = chunk
-            if chunk.chunk_type == ChunkType.TIME_CONTEXT:
-                last_time_context = chunk
-                break
-
-        if not force and last_time_context is not None:
-            elapsed = (
-                now - _as_naive_local(last_time_context.timestamp)
-            ).total_seconds()
-            if elapsed < TIME_CONTEXT_REFRESH_SECONDS:
-                return None
-
-        local_now = now.astimezone()
-        offset = local_now.strftime("%z")
-        offset_text = (
-            f"UTC{offset[:3]}:{offset[3:]}" if len(offset) == 5 else "本地时区"
-        )
-        if previous is None:
-            baseline = "上一条模型可见消息"
-            elapsed_text = "unavailable"
-        else:
-            baseline = (
-                "上一条时间上下文"
-                if previous.chunk_type == ChunkType.TIME_CONTEXT
-                else "上一条模型可见消息"
-            )
-            elapsed_text = _format_elapsed(
-                (now - _as_naive_local(previous.timestamp)).total_seconds()
-            )
-
-        text = (
-            "time-context\n"
-            "系统在发送本请求前采样的当前时间（不是用户输入）:\n"
-            f"- 当前时间: {local_now.isoformat(timespec='seconds')}\n"
-            f"- 时区偏移: {offset_text}\n"
-            f"- 距{baseline}: {elapsed_text}"
-        )
-        chunk = self.chunk_manager.add_time_context(text)
-        chunk.timestamp = now
-        return chunk
-    
     def _try_fix_json(self, raw_json: str) -> dict:
         """尝试修复常见的 JSON 格式问题
         
@@ -901,7 +822,9 @@ class Paw:
             brief = result.replace('\n', ' ')[:40]
             return {'line1': brief, 'line2': '', 'has_line2': False}
     
-    async def _call_llm_with_tools(self, messages: List[Dict]) -> Dict[str, Any]:
+    async def _call_llm_with_tools(
+        self, messages: List[Dict], tools: List[Dict]
+    ) -> Dict[str, Any]:
         """调用语言模型（支持Function Calling + 流式输出）
         
         Returns:
@@ -954,7 +877,7 @@ class Paw:
                 response = await self.llm.chat(
                     messages,
                     model=self.model,
-                    tools=TOOLS_SCHEMA,
+                    tools=tools,
                     tool_choice="auto",
                     temperature=self.api_temperature,
                     max_tokens=self.api_max_tokens,
@@ -1151,7 +1074,6 @@ class Paw:
         """处理用户输入 - 完全符合OpenAI Function Calling标准"""
         # 0. 添加用户输入
         if add_user:
-            self._maybe_add_time_context(force=True)
             self.chunk_manager.add_user_input(user_input)
             self._persist_session()
         
@@ -1164,13 +1086,20 @@ class Paw:
         while True:
             step_count += 1
             
-            # 从chunk_manager获取上下文消息
-            if self._maybe_add_time_context() is not None:
+            # 每次请求前由所有子提醒判断是否追加新内容；提醒位于当前上下文末尾
+            tools = get_tools_schema()
+            self.chunk_manager.tools_schema = tools
+            if self.reminders.apply(
+                self.chunk_manager,
+                workspace_dir=self.workspace_dir,
+                tool_schemas=tools,
+                turn_step=step_count,
+            ):
                 self._persist_session()
             messages = self.chunk_manager.get_context_for_llm()
             
             # 调用支持Function Calling的API
-            assistant_message = await self._call_llm_with_tools(messages)
+            assistant_message = await self._call_llm_with_tools(messages, tools)
             
             # 提取内容和工具调用
             content = assistant_message.get("content")

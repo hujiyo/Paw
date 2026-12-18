@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import List, Dict, Any, Optional, Literal, Tuple
 from enum import Enum
 import copy
+import re
 from colorama import Fore, Style
 
 from compaction import format_compact_summary
@@ -23,8 +24,24 @@ class ChunkType(Enum):
     TOOL_CALL = "tool_call"    # 工具调用
     TOOL_RESULT = "tool_result"  # 工具结果
     COMPACT = "compact_summary"  # 上下文压缩摘要，同时标记新的上下文起点
-    TIME_CONTEXT = "time_context"  # 请求前采样的时间上下文，作为 user 角色附加到末尾
+    REMINDER = "reminder"      # 请求前生成的上下文提醒，作为 user 角色附加在末尾
     SHELL = "shell"            # 旧会话中遗留的终端快照；不再生成，也不进入模型上下文
+
+
+PROTECTED_CHUNK_TYPES = frozenset(
+    {ChunkType.SYSTEM, ChunkType.COMPACT, ChunkType.REMINDER}
+)
+
+
+def format_reminder(content: str) -> str:
+    """把提醒正文包装成模型可见的 system-reminder 用户消息。"""
+    safe = re.sub(
+        r"</(system-reminder)(\s*)>",
+        lambda match: "<\\/" + match.group(1) + match.group(2) + ">",
+        content,
+        flags=re.IGNORECASE,
+    )
+    return f"<system-reminder>\n{safe}\n</system-reminder>"
 
 
 @dataclass
@@ -55,7 +72,7 @@ class Chunk:
             ChunkType.TOOL_CALL: Fore.CYAN,       # 工具调用 - 青色
             ChunkType.TOOL_RESULT: Fore.YELLOW,   # 工具结果 - 黄色
             ChunkType.COMPACT: Fore.CYAN,         # 上下文压缩摘要 - 青色
-            ChunkType.TIME_CONTEXT: Fore.CYAN,    # 时间上下文 - 青色
+            ChunkType.REMINDER: Fore.CYAN,        # 上下文提醒 - 青色
             ChunkType.SHELL: Fore.MAGENTA,        # Shell输出 - 紫色
         }
         
@@ -85,12 +102,16 @@ def _chunk_from_json(item: Any, index: int) -> Chunk:
     type_value = item["type"]
     if not isinstance(type_value, str):
         raise TypeError(f"chunk[{index}].type 必须是字符串")
-    try:
-        chunk_type = ChunkType(type_value)
-    except ValueError as exc:
-        raise ValueError(
-            f"chunk[{index}].type 不是已知语块类型: {type_value!r}"
-        ) from exc
+    legacy_time_context = type_value == "time_context"
+    if legacy_time_context:
+        chunk_type = ChunkType.REMINDER
+    else:
+        try:
+            chunk_type = ChunkType(type_value)
+        except ValueError as exc:
+            raise ValueError(
+                f"chunk[{index}].type 不是已知语块类型: {type_value!r}"
+            ) from exc
 
     content = item["content"]
     if not isinstance(content, str):
@@ -110,6 +131,8 @@ def _chunk_from_json(item: Any, index: int) -> Chunk:
     if not isinstance(metadata_value, dict):
         raise TypeError(f"chunk[{index}].metadata 必须是字典")
     metadata = copy.deepcopy(metadata_value)
+    if legacy_time_context:
+        metadata.setdefault("source", "time-context")
 
     tokens_value = item.get("tokens")
     if tokens_value is None:
@@ -289,11 +312,20 @@ class ChunkManager:
         self._recalculate_tokens()
         return chunk
 
-    def add_time_context(self, content: str) -> Chunk:
-        """追加一段模型可见的时间上下文（发送时包装为 user 角色的 system-reminder）。"""
-        return self.add_chunk(
-            content, ChunkType.TIME_CONTEXT, metadata={"source": "time-context"}
-        )
+    def add_reminder(
+        self,
+        content: str,
+        source: str,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Chunk:
+        """追加一条模型可见的上下文提醒（发送时包装为 user 角色的 system-reminder）。"""
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError("提醒来源必须是非空字符串")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("提醒内容必须是非空字符串")
+        data = copy.deepcopy(metadata) if metadata else {}
+        data["source"] = source
+        return self.add_chunk(content, ChunkType.REMINDER, metadata=data)
     
     def _enforce_max_call_pairs(self, tool_name: str, max_pairs: int):
         """
@@ -435,11 +467,11 @@ class ChunkManager:
                     "content": format_compact_summary(chunk.content),
                 })
 
-            # 时间上下文：以 user 角色发送的 system-reminder，不伪装成真实用户输入
-            elif chunk.chunk_type == ChunkType.TIME_CONTEXT:
+            # 上下文提醒：以 user 角色发送的 system-reminder，不伪装成真实用户输入
+            elif chunk.chunk_type == ChunkType.REMINDER:
                 messages.append({
                     "role": "user",
-                    "content": f"<system-reminder>\n{chunk.content}\n</system-reminder>",
+                    "content": format_reminder(chunk.content),
                 })
             
         # 添加剩余的系统内容
@@ -633,7 +665,7 @@ class ChunkManager:
     def get_editable_chunks(self) -> List[Tuple[int, 'Chunk']]:
         """获取当前活动上下文中可由用户手动编辑的语块。
 
-        系统提示词、压缩摘要和时间上下文不可编辑。压缩摘要同时是活动
+        系统提示词、压缩摘要和上下文提醒不可编辑。压缩摘要同时是活动
         上下文的边界，删除它会让更早的历史重新生效，因此不把它暴露为
         可删除语块。
         
@@ -642,11 +674,7 @@ class ChunkManager:
         """
         editable = []
         for i, chunk in self.get_active_chunks():
-            if chunk.chunk_type not in (
-                ChunkType.SYSTEM,
-                ChunkType.COMPACT,
-                ChunkType.TIME_CONTEXT,
-            ):
+            if chunk.chunk_type not in PROTECTED_CHUNK_TYPES:
                 editable.append((i, chunk))
         return editable
     
@@ -668,11 +696,7 @@ class ChunkManager:
         if 0 <= index < len(self.chunks):
             chunk = self.chunks[index]
             boundary = self._last_compaction_index()
-            if chunk.chunk_type in (
-                ChunkType.SYSTEM,
-                ChunkType.COMPACT,
-                ChunkType.TIME_CONTEXT,
-            ):
+            if chunk.chunk_type in PROTECTED_CHUNK_TYPES:
                 return False
             if boundary != -1 and index < boundary:
                 return False
@@ -744,11 +768,7 @@ class ChunkManager:
         if 0 <= index < len(self.chunks):
             chunk = self.chunks[index]
             boundary = self._last_compaction_index()
-            if chunk.chunk_type in (
-                ChunkType.SYSTEM,
-                ChunkType.COMPACT,
-                ChunkType.TIME_CONTEXT,
-            ):
+            if chunk.chunk_type in PROTECTED_CHUNK_TYPES:
                 return False
             if boundary != -1 and index < boundary:
                 return False

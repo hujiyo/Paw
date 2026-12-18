@@ -28,7 +28,10 @@ def build_full_manager() -> ChunkManager:
     manager = ChunkManager(max_tokens=4096, tools_schema=copy.deepcopy(TOOLS_SCHEMA))
     manager.add_system_prompt("你是测试助手。\n系统提示词需要完整保留。")
     manager.add_user_input("第一问\n带换行和 emoji 🙂")
-    manager.add_time_context("time-context\n- 当前时间: 2026-01-02T03:04:05+08:00")
+    manager.add_reminder(
+        "time-context\n- 当前时间: 2026-01-02T03:04:05+08:00",
+        "time-context",
+    )
     manager.add_thought("内部思考：先调用工具")
     manager.add_tool_call("tool_call: demo(path='a.txt')")
     manager.add_assistant_response(
@@ -116,6 +119,30 @@ class ChunkRoundTripTests(unittest.TestCase):
         self.assertEqual(restored.tools_tokens, manager.tools_tokens)
         self.assertEqual(restored.get_context_for_llm(), manager.get_context_for_llm())
         self.assertEqual(restored.to_json(), exported)
+
+    def test_legacy_time_context_is_loaded_as_reminder(self):
+        legacy = {
+            "content": "time-context\n旧读数",
+            "type": "time_context",
+            "timestamp": "2026-01-02T03:04:05",
+            "tokens": 5,
+            "metadata": {},
+        }
+        restored = ChunkManager.from_json([legacy])
+
+        self.assertEqual(len(restored.chunks), 1)
+        chunk = restored.chunks[0]
+        self.assertEqual(chunk.chunk_type, ChunkType.REMINDER)
+        self.assertEqual(chunk.metadata["source"], "time-context")
+        self.assertEqual(
+            restored.get_context_for_llm(),
+            [
+                {
+                    "role": "user",
+                    "content": "<system-reminder>\ntime-context\n旧读数\n</system-reminder>",
+                }
+            ],
+        )
 
     def test_restored_manager_can_continue_and_edit(self):
         manager = build_full_manager()

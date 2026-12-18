@@ -24,6 +24,21 @@ def plain(text: str) -> str:
     return ANSI_RE.sub("", text).replace("\r", "")
 
 
+def is_reminder(message) -> bool:
+    return (
+        message.get("role") == "user"
+        and str(message.get("content", "")).startswith("<system-reminder>\n")
+    )
+
+
+def user_prompts(messages):
+    return [
+        message
+        for message in messages
+        if message.get("role") == "user" and not is_reminder(message)
+    ]
+
+
 def system_text(request) -> str:
     return "\n".join(
         str(message.get("content") or "")
@@ -193,7 +208,7 @@ class CliHarnessE2ETests(unittest.TestCase):
             self.assertIn("显示正文", out)
             self.assertLess(out.index("Thought for"), out.index("显示正文"))
 
-    def test_time_context_is_appended_outside_system_prompt(self):
+    def test_time_reminder_is_appended_after_user_message(self):
         with FakeLLMServer(
             [{"content": "first reply"}, {"content": "second reply"}]
         ) as server:
@@ -211,13 +226,17 @@ class CliHarnessE2ETests(unittest.TestCase):
         self.assertNotIn("运行时长:", system_text)
         self.assertEqual(first_messages[0], second_messages[0])
 
-        first_reminders = [
-            message
-            for message in first_messages
-            if message.get("role") == "user"
-            and "<system-reminder>" in str(message.get("content", ""))
-        ]
-        self.assertEqual(len(first_reminders), 1)
+        first_reminders = [message for message in first_messages if is_reminder(message)]
+        self.assertEqual(
+            [message["content"].splitlines()[1] for message in first_reminders],
+            ["time-context", "tool-list"],
+        )
+        prompts = user_prompts(first_messages)
+        self.assertEqual(prompts[-1], {"role": "user", "content": "first question"})
+        self.assertEqual(
+            first_messages.index(prompts[-1]) + 1,
+            first_messages.index(first_reminders[0]),
+        )
         reminder_text = first_reminders[0]["content"]
         self.assertTrue(reminder_text.startswith("<system-reminder>\ntime-context\n"))
         self.assertIn("当前时间:", reminder_text)
@@ -226,30 +245,102 @@ class CliHarnessE2ETests(unittest.TestCase):
         )
         self.assertIn("时区偏移: UTC", reminder_text)
 
-        # 第二次请求完整复用第一次请求的前缀，时间读数只追加不替换
+        # 第二次请求完整复用第一次请求的前缀，仍处于 10 分钟间隔内，不追加新读数
         self.assertEqual(second_messages[:len(first_messages)], first_messages)
-        second_reminders = [
-            message
-            for message in second_messages
-            if message.get("role") == "user"
-            and "<system-reminder>" in str(message.get("content", ""))
-        ]
-        self.assertEqual(len(second_reminders), 2)
-        self.assertEqual(second_reminders[0], first_reminders[0])
+        self.assertEqual(
+            second_messages[len(first_messages):],
+            [
+                {"role": "assistant", "content": "first reply"},
+                {"role": "user", "content": "second question"},
+            ],
+        )
 
         store = self.session_store()
         record = store.load(store.list_sessions()[0]["session_id"])
         self.assertEqual(record.turn_count, 2)
-        time_chunks = [
-            chunk for chunk in record.chunks if chunk["type"] == "time_context"
+        reminder_chunks = [
+            chunk for chunk in record.chunks if chunk["type"] == "reminder"
         ]
-        self.assertEqual(len(time_chunks), 2)
+        self.assertEqual(
+            [chunk["metadata"]["source"] for chunk in reminder_chunks],
+            ["time-context", "tool-list"],
+        )
         self.assertNotIn(
             "当前时间:",
             "\n".join(
                 chunk["content"] for chunk in record.chunks if chunk["type"] == "system"
             ),
         )
+
+    def test_agents_file_is_injected_on_first_request_and_updated(self):
+        path = self.work / "AGENTS.md"
+        path.write_text("RULE_V1_E2E", encoding="utf-8")
+        with FakeLLMServer([{"content": "first reply"}]) as first_server:
+            proc, out, err = self.run_cli(first_server, "first question\n/exit\n")
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            messages = first_server.requests[0]["body"]["messages"]
+            agents = [
+                message
+                for message in messages
+                if is_reminder(message)
+                and message["content"].startswith("<system-reminder>\nagents-md\n")
+            ]
+            self.assertEqual(len(agents), 1)
+            self.assertIn("RULE_V1_E2E", agents[0]["content"])
+            prompts = user_prompts(messages)
+            self.assertEqual(
+                prompts[-1], {"role": "user", "content": "first question"}
+            )
+            self.assertGreater(messages.index(agents[0]), messages.index(prompts[-1]))
+
+        store = self.session_store()
+        session_id = store.list_sessions()[0]["session_id"]
+        saved_agents = [
+            chunk
+            for chunk in store.load(session_id).chunks
+            if chunk["type"] == "reminder"
+            and chunk["metadata"]["source"] == "agents-md"
+        ]
+        self.assertEqual(len(saved_agents), 1)
+
+        path.write_text("RULE_V2_E2E", encoding="utf-8")
+        with FakeLLMServer([
+            {"content": "second reply"},
+            {"content": "third reply"},
+        ]) as resumed_server:
+            proc, out, err = self.run_cli(
+                resumed_server,
+                "second question\nthird question\n/exit\n",
+                args=("--resume",),
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            second_messages = resumed_server.requests[0]["body"]["messages"]
+            third_messages = resumed_server.requests[1]["body"]["messages"]
+
+        def agents_reminders(messages):
+            return [
+                message
+                for message in messages
+                if is_reminder(message)
+                and message["content"].startswith("<system-reminder>\nagents-md\n")
+            ]
+
+        second_agents = agents_reminders(second_messages)
+        self.assertEqual(len(second_agents), 2)
+        self.assertIn("RULE_V1_E2E", second_agents[0]["content"])
+        self.assertIn("已更新", second_agents[1]["content"])
+        self.assertIn("RULE_V2_E2E", second_agents[1]["content"])
+        self.assertEqual(user_prompts(second_messages)[-1]["content"], "second question")
+        self.assertEqual(second_messages[-1], second_agents[1])
+        self.assertEqual(len(agents_reminders(third_messages)), 2)
+
+        final_agents = [
+            chunk
+            for chunk in store.load(session_id).chunks
+            if chunk["type"] == "reminder"
+            and chunk["metadata"]["source"] == "agents-md"
+        ]
+        self.assertEqual(len(final_agents), 2)
 
     def test_resume_preserves_saved_context_verbatim(self):
         (self.work / "note.txt").write_text("hello from note", encoding="utf-8")
@@ -801,11 +892,18 @@ class CliHarnessE2ETests(unittest.TestCase):
             self.assertEqual(len(server.requests), 2)
             first_msgs = chats[0]["body"]["messages"]
             self.assertEqual(first_msgs[-1]["role"], "user")
-            self.assertEqual(first_msgs[-1]["content"], "first question")
+            self.assertTrue(is_reminder(first_msgs[-1]))
+            self.assertEqual(
+                user_prompts(first_msgs)[-1],
+                {"role": "user", "content": "first question"},
+            )
 
             retry_msgs = chats[1]["body"]["messages"]
-            self.assertEqual(retry_msgs[-1]["role"], "user")
-            self.assertEqual(retry_msgs[-1]["content"], "first question")
+            self.assertEqual(
+                user_prompts(retry_msgs)[-1],
+                {"role": "user", "content": "first question"},
+            )
+            self.assertTrue(is_reminder(retry_msgs[-1]))
             self.assertNotIn("first answer", str(retry_msgs))
 
         store = self.session_store()
@@ -833,9 +931,14 @@ class CliHarnessE2ETests(unittest.TestCase):
             self.assertEqual(len(server.requests), 3)
 
             chats = [request["body"]["messages"] for request in server.requests]
-            self.assertEqual(chats[0][-1]["content"], "first question")
-            self.assertEqual(chats[1][-1]["content"], "second question")
-            self.assertEqual(chats[2][-1]["content"], "third question")
+            for messages, question in zip(
+                chats, ["first question", "second question", "third question"]
+            ):
+                self.assertEqual(
+                    user_prompts(messages)[-1],
+                    {"role": "user", "content": question},
+                )
+                self.assertTrue(is_reminder(messages[-1]))
             self.assertNotIn("first answer", str(chats[1]))
             self.assertNotIn("second answer", str(chats[2]))
 

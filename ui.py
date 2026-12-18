@@ -679,9 +679,10 @@ class UI:
                     f"{self.COLORS['assistant_text']}{chunk.content}{Style.RESET_ALL}"
                 )
 
-            elif chunk.chunk_type == ChunkType.TIME_CONTEXT:
+            elif chunk.chunk_type == ChunkType.REMINDER:
+                source = chunk.metadata.get("source") or "reminder"
                 print(
-                    f"\n{self.COLORS['dim']}⏱ 上下文注入 · time-context{Style.RESET_ALL}\n"
+                    f"\n{self.COLORS['dim']}↳ 上下文注入 · {source}{Style.RESET_ALL}\n"
                     f"{self.COLORS['dim']}{chunk.content}{Style.RESET_ALL}"
                 )
 
@@ -855,6 +856,7 @@ class UI:
             ChunkType.TOOL_CALL: ('CALL', self.COLORS['tool_name']),
             ChunkType.TOOL_RESULT: ('TOOL', self.COLORS['dim']),
             ChunkType.COMPACT: ('SUM ', Fore.CYAN),
+            ChunkType.REMINDER: ('NOTE', Fore.CYAN),
             ChunkType.SHELL: ('TERM', Fore.MAGENTA),
             ChunkType.THOUGHT: ('MIND', Fore.CYAN),
         }

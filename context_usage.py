@@ -9,7 +9,7 @@ THOUGHT / TOOL_CALL 语块不会进入请求，因此不计入。
 from dataclasses import dataclass
 from typing import Tuple
 
-from chunk_system import ChunkManager, ChunkType
+from chunk_system import ChunkManager, ChunkType, format_reminder
 from compaction import format_compact_summary
 from core.tokens import DEFAULT_COUNTER, count_json, count_text
 
@@ -74,10 +74,8 @@ def build_context_usage(
             tool_result_tokens += count_text(chunk.content)
         elif chunk.chunk_type == ChunkType.COMPACT:
             conversation_tokens += count_text(format_compact_summary(chunk.content))
-        elif chunk.chunk_type == ChunkType.TIME_CONTEXT:
-            conversation_tokens += count_text(
-                f"<system-reminder>\n{chunk.content}\n</system-reminder>"
-            )
+        elif chunk.chunk_type == ChunkType.REMINDER:
+            conversation_tokens += count_text(format_reminder(chunk.content))
 
     tokens_by_key = {
         "system": system_tokens,

@@ -1,29 +1,51 @@
-"""时间上下文的追加策略与模型消息形态。"""
+"""时间提醒的触发、相对时长与消息形态。"""
 
+import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from chunk_system import ChunkManager, ChunkType
-from paw import Paw, TIME_CONTEXT_REFRESH_SECONDS
+from reminders import (
+    TIME_CONTEXT_REFRESH_SECONDS,
+    ReminderManager,
+    TimeReminder,
+)
+
+TZ = timezone(timedelta(hours=8))
 
 
 class TimeContextTests(unittest.TestCase):
-    def _paw(self):
-        manager = ChunkManager(max_tokens=4096)
-        manager.add_system_prompt("系统提示")
-        manager.add_user_input("问题")
-        paw = Paw.__new__(Paw)
-        paw.chunk_manager = manager
-        return paw, manager
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="paw-time-reminder-")
+        self.addCleanup(self.tmp.cleanup)
+        self.now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=TZ)
+        self.manager = ChunkManager(max_tokens=4096)
+        self.manager.add_system_prompt("系统提示")
+        self.reminders = ReminderManager(clock=lambda: self.now)
+        self.reminders.register(TimeReminder())
 
-    def test_new_turn_adds_time_context_as_user_reminder(self):
-        paw, manager = self._paw()
-        chunk = paw._maybe_add_time_context(force=True)
+    def apply(self, step=1):
+        return self.reminders.apply(
+            self.manager,
+            workspace_dir=Path(self.tmp.name),
+            tool_schemas=[],
+            turn_step=step,
+        )
 
-        self.assertIsNotNone(chunk)
-        self.assertEqual(chunk.chunk_type, ChunkType.TIME_CONTEXT)
-        self.assertIn("当前时间:", chunk.content)
-        messages = manager.get_context_for_llm()
+    def test_time_is_a_separate_reminder_after_the_current_user_message(self):
+        self.manager.add_user_input("问题")
+        appended = self.apply()
+
+        self.assertEqual(len(appended), 1)
+        chunk = appended[0]
+        self.assertEqual(chunk.chunk_type, ChunkType.REMINDER)
+        self.assertEqual(chunk.metadata["source"], "time-context")
+        self.assertEqual(chunk.timestamp, self.now)
+        self.assertIn("当前时间: 2026-01-02T03:04:05+08:00", chunk.content)
+        self.assertIn("时区偏移: UTC+08:00", chunk.content)
+        self.assertIn("距上一条模型可见消息: unavailable", chunk.content)
+        messages = self.manager.get_context_for_llm()
         self.assertEqual(messages[-2], {"role": "user", "content": "问题"})
         self.assertEqual(messages[-1]["role"], "user")
         self.assertTrue(
@@ -32,42 +54,55 @@ class TimeContextTests(unittest.TestCase):
             )
         )
 
-    def test_tool_loop_refreshes_only_after_interval_and_keeps_prefix(self):
-        paw, manager = self._paw()
-        first = paw._maybe_add_time_context(force=True)
-        self.assertIsNone(paw._maybe_add_time_context())
+    def test_preceding_model_message_is_measured_before_the_new_user_input(self):
+        self.manager.add_user_input("旧问题")
+        self.manager.add_assistant_response("旧回答")
+        self.manager.chunks[-1].timestamp = self.now - timedelta(minutes=7, seconds=25)
+        self.manager.add_user_input("新问题")
 
-        first.timestamp = datetime.now() - timedelta(
-            seconds=TIME_CONTEXT_REFRESH_SECONDS + 1
+        appended = self.apply()
+
+        self.assertEqual(len(appended), 1)
+        self.assertIn("距上一条模型可见消息: 7分25秒", appended[0].content)
+
+    def test_time_refresh_is_throttled_for_all_steps(self):
+        self.manager.add_user_input("问题")
+        first = self.apply(1)
+        self.assertEqual(len(first), 1)
+
+        self.now += timedelta(seconds=TIME_CONTEXT_REFRESH_SECONDS - 1)
+        self.assertEqual(self.apply(2), [])
+
+        self.now += timedelta(seconds=1)
+        tool_result = self.manager.add_tool_result(
+            "结果", tool_call_id="call_1", tool_name="demo"
         )
-        refreshed = paw._maybe_add_time_context()
-        self.assertIsNotNone(refreshed)
+        tool_result.timestamp = self.now
+        refreshed = self.apply(2)
+
+        self.assertEqual(len(refreshed), 1)
+        self.assertIn("距上一条时间上下文: 10分0秒", refreshed[0].content)
         self.assertEqual(
-            sum(c.chunk_type == ChunkType.TIME_CONTEXT for c in manager.chunks), 2
+            sum(c.chunk_type == ChunkType.REMINDER for c in self.manager.chunks), 2
         )
-        self.assertIs(manager.chunks[2], first)
-        self.assertEqual(manager.chunks[1].content, "问题")
 
     def test_long_pause_adds_one_reading_not_missed_intervals(self):
-        paw, manager = self._paw()
-        first = paw._maybe_add_time_context(force=True)
-        first.timestamp = datetime.now() - timedelta(hours=3, minutes=27)
+        self.manager.add_user_input("问题")
+        first = self.apply(1)
+        self.assertEqual(len(first), 1)
 
-        refreshed = paw._maybe_add_time_context()
-        self.assertIsNotNone(refreshed)
-        self.assertEqual(
-            sum(c.chunk_type == ChunkType.TIME_CONTEXT for c in manager.chunks), 2
-        )
-        self.assertIn("3小时", refreshed.content)
+        self.now += timedelta(hours=3, minutes=27)
+        refreshed = self.apply(2)
 
-        # 暂停后连续多步都只看到刚追加的那一条，不会补发错过的窗口
-        for _ in range(20):
-            self.assertIsNone(paw._maybe_add_time_context())
+        self.assertEqual(len(refreshed), 1)
+        self.assertIn("距上一条时间上下文: 3小时27分", refreshed[0].content)
+        for _ in range(5):
+            self.assertEqual(self.apply(2), [])
         self.assertEqual(
-            sum(c.chunk_type == ChunkType.TIME_CONTEXT for c in manager.chunks), 2
+            sum(c.chunk_type == ChunkType.REMINDER for c in self.manager.chunks), 2
         )
-        self.assertIs(manager.chunks[2], first)
-        self.assertIs(manager.chunks[3], refreshed)
+        self.assertIs(self.manager.chunks[2], first[0])
+        self.assertIs(self.manager.chunks[3], refreshed[0])
 
 
 if __name__ == "__main__":

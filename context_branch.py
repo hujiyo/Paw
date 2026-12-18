@@ -37,7 +37,12 @@ from typing import List, Dict, Any, Optional, Callable, Tuple
 from pathlib import Path
 from enum import Enum
 
-from chunk_system import ChunkManager, ChunkType, Chunk
+from chunk_system import (
+    PROTECTED_CHUNK_TYPES,
+    ChunkManager,
+    ChunkType,
+    Chunk,
+)
 
 
 class BranchTrigger(Enum):
@@ -321,7 +326,7 @@ class ContextBranch:
         for idx in sorted(indices):
             if idx in active_indices:
                 chunk = self.main_chunk_manager.chunks[idx]
-                if chunk.chunk_type not in (ChunkType.SYSTEM, ChunkType.COMPACT):
+                if chunk.chunk_type not in PROTECTED_CHUNK_TYPES:
                     valid_indices.append(idx)
         
         if not valid_indices:
@@ -368,7 +373,7 @@ class ContextBranch:
         for idx in sorted(indices, reverse=True):
             if idx in active_indices:
                 chunk = self.main_chunk_manager.chunks[idx]
-                if chunk.chunk_type not in (ChunkType.SYSTEM, ChunkType.COMPACT):
+                if chunk.chunk_type not in PROTECTED_CHUNK_TYPES:
                     valid_indices.append(idx)
         
         if not valid_indices:
@@ -412,8 +417,11 @@ class ContextBranch:
             return {"success": False, "error": f"索引 {index} 超出范围"}
         
         chunk = self.main_chunk_manager.chunks[index]
-        if chunk.chunk_type in (ChunkType.SYSTEM, ChunkType.COMPACT):
-            return {"success": False, "error": "不能编辑系统提示词或压缩摘要"}
+        if chunk.chunk_type in PROTECTED_CHUNK_TYPES:
+            return {
+                "success": False,
+                "error": "不能编辑系统提示词、压缩摘要或上下文提醒",
+            }
         
         operation = EditOperation(
             operation="rewrite",
