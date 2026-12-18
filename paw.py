@@ -349,7 +349,7 @@ class Paw:
             self.system_prompt = restored_system[-1]
             self.ui.print_dim(
                 f"[会话] 模式 {mode} 已不在当前配置中，"
-                "沿用会话保存的系统提示词；可用 /mode 切换"
+                "沿用会话保存的系统提示词"
             )
         elif mode_missing:
             self.current_mode = DEFAULT_MODE
@@ -374,7 +374,20 @@ class Paw:
         self.ui.print_dim(f"[会话] 已加载 {record.session_id}: {record.title}")
         return True
 
+    def _has_conversation_messages(self) -> bool:
+        """当前会话是否已有系统提示词之外的语块。"""
+        return any(
+            chunk.chunk_type != ChunkType.SYSTEM
+            for chunk in self.chunk_manager.chunks
+        )
+
     def _change_mode(self, value: str) -> bool:
+        if self._has_conversation_messages():
+            self.ui.print_error(
+                "[模式] 会话已有消息，不能切换模式；"
+                "请用 /new 或 /clear 开始新会话，并在发送消息前设置模式"
+            )
+            return False
         try:
             mode_definition = self.mode_registry.get(value)
         except (TypeError, ValueError) as e:
@@ -1491,14 +1504,21 @@ class Paw:
                         )
                     continue
 
-                if user_input.startswith('/mode'):
-                    parts = user_input.split(maxsplit=1)
-                    if len(parts) == 1:
-                        self.ui.print_dim(f"[模式] 当前模式: {self.current_mode}")
+                mode_parts = user_input.split(maxsplit=1)
+                if mode_parts[0] == '/mode':
+                    if len(mode_parts) == 1:
+                        locked = (
+                            "（已锁定；/new 或 /clear 后可重新选择）"
+                            if self._has_conversation_messages()
+                            else ""
+                        )
+                        self.ui.print_dim(
+                            f"[模式] 当前模式: {self.current_mode}{locked}"
+                        )
                         for item in self.mode_registry.list_modes_with_meta():
                             self.ui.print_dim(f"  {item['name']} — {item['desc']}")
                     else:
-                        self._change_mode(parts[1].strip())
+                        self._change_mode(mode_parts[1].strip())
                     continue
 
                 if user_input == '/effort' or user_input.startswith('/effort '):

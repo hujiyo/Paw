@@ -527,9 +527,10 @@ class CliHarnessE2ETests(unittest.TestCase):
         }
         with FakeLLMServer([{"content": "first reply"}]) as first_server:
             proc, out, err = self.run_cli(
-                first_server, "first question\n/exit\n", modes=modes
+                first_server, "/mode coding\nfirst question\n/exit\n", modes=modes
             )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("[模式] 已切换为 coding", out)
 
         store = self.session_store()
         sessions = store.list_sessions()
@@ -540,14 +541,15 @@ class CliHarnessE2ETests(unittest.TestCase):
         with FakeLLMServer(turns) as second_server:
             proc, out, err = self.run_cli(
                 second_server,
-                "/rename 重命名会话\nsecond question\n/mode coding\n/mode\n/status\n/sessions\n/exit\n",
+                "/rename 重命名会话\nsecond question\n/mode default\n/mode\n/status\n/sessions\n/exit\n",
                 args=("--resume",),
                 modes=modes,
             )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
             self.assertIn(f"[会话] 已加载 {session_id}", out)
             self.assertIn("重命名会话", out)
-            self.assertIn("当前模式: coding", out)
+            self.assertIn("会话已有消息，不能切换模式", out)
+            self.assertIn("当前模式: coding（已锁定", out)
             self.assertIn("模式: coding", out)
             self.assertIn("second reply", out)
 
@@ -628,9 +630,9 @@ class CliHarnessE2ETests(unittest.TestCase):
         with FakeLLMServer(turns) as server:
             proc, out, err = self.run_cli(
                 server,
-                "/mode\n/mode notes\nfirst question\n"
-                "/mode coding\nsecond question\n"
-                "/mode default\nthird question\n"
+                "/mode\n/mode notes\nfirst question\n/new\n"
+                "/mode coding\nsecond question\n/new\n"
+                "/mode default\nthird question\n/new\n"
                 "/mode missing\n/exit\n",
                 modes=modes,
             )
@@ -689,7 +691,8 @@ class CliHarnessE2ETests(unittest.TestCase):
         ) as second_server:
             proc, out, err = self.run_cli(
                 second_server,
-                "/status\n/mode\nresumed question\n/new\nnew question\n/exit\n",
+                "/status\n/mode\nresumed question\n/mode default\n"
+                "/new\nnew question\n/exit\n",
                 args=("--resume",),
             )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
@@ -699,6 +702,7 @@ class CliHarnessE2ETests(unittest.TestCase):
             self.assertIn("模式: coding", out)
             self.assertIn("default — 默认 Paw 角色", out)
             self.assertNotIn("coding — 替换默认角色", out)
+            self.assertIn("会话已有消息，不能切换模式", out)
             self.assertIn("新会话使用 default", out)
             self.assertEqual(len(second_server.requests), 2)
 
@@ -708,7 +712,7 @@ class CliHarnessE2ETests(unittest.TestCase):
             self.assertIn("我是Paw", new_session_prompt)
             self.assertNotIn("RESUME_CODING_ROLE", new_session_prompt)
 
-    def test_resume_ignores_new_prompt_until_mode_reselected(self):
+    def test_resume_keeps_saved_mode_prompt_until_new_session(self):
         modes_v1 = {
             "coding": {
                 "prompt": "MODE_PROMPT_V1：旧版工程师角色。",
@@ -730,23 +734,25 @@ class CliHarnessE2ETests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
 
         with FakeLLMServer(
-            [{"content": "resumed answer"}, {"content": "after reselect"}]
+            [{"content": "resumed answer"}, {"content": "new session answer"}]
         ) as second_server:
             proc, out, err = self.run_cli(
                 second_server,
-                "resumed question\n/mode coding\nafter reselect\n/exit\n",
+                "resumed question\n/mode coding\n/new\n/mode coding\n"
+                "new session question\n/exit\n",
                 args=("--resume",),
                 modes=modes_v2,
             )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("会话已有消息，不能切换模式", out)
             self.assertEqual(len(second_server.requests), 2)
             resumed_prompt = system_text(second_server.requests[0])
             self.assertIn("MODE_PROMPT_V1", resumed_prompt)
             self.assertNotIn("MODE_PROMPT_V2", resumed_prompt)
-            reselected_prompt = system_text(second_server.requests[1])
-            self.assertIn("MODE_PROMPT_V2", reselected_prompt)
-            self.assertNotIn("MODE_PROMPT_V1", reselected_prompt)
-            self.assertNotIn("我是Paw", reselected_prompt)
+            new_session_prompt = system_text(second_server.requests[1])
+            self.assertIn("MODE_PROMPT_V2", new_session_prompt)
+            self.assertNotIn("MODE_PROMPT_V1", new_session_prompt)
+            self.assertNotIn("我是Paw", new_session_prompt)
 
     def test_invalid_mode_config_fails_before_calling_gateway(self):
         with FakeLLMServer([]) as server:
@@ -1135,7 +1141,7 @@ class CliHarnessE2ETests(unittest.TestCase):
                 ],
             )
 
-    def test_mode_switch_does_not_discard_unfinished_loop(self):
+    def test_rejected_mode_switch_keeps_unfinished_loop_and_mode(self):
         (self.work / "note.txt").write_text("hello from note", encoding="utf-8")
         modes = {"coding": {"prompt": "MODE_PROMPT_AFTER_SWITCH"}}
         turns = [
@@ -1162,7 +1168,9 @@ class CliHarnessE2ETests(unittest.TestCase):
                 modes=modes,
             )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
-            self.assertIn("MODE_PROMPT_AFTER_SWITCH", system_text(server.requests[2]))
+            self.assertIn("会话已有消息，不能切换模式", out)
+            self.assertNotIn("MODE_PROMPT_AFTER_SWITCH", system_text(server.requests[2]))
+            self.assertIn("我是Paw", system_text(server.requests[2]))
             self.assertIn("切换模式后继续完成", out)
             self.assertEqual(len(server.requests), 3)
             retry_request = server.requests[2]["body"]
