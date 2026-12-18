@@ -14,14 +14,20 @@
 
 import asyncio
 import json
+import math
+import random
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 
 
 DEFAULT_TIMEOUT = 180.0
+DEFAULT_RETRIES = 5
+DEFAULT_INITIAL_RETRY_DELAY = 0.5
+DEFAULT_MAX_RETRY_DELAY = 10.0
+DEFAULT_RETRY_JITTER = 0.1
 
 
 class LLMError(Exception):
@@ -74,6 +80,7 @@ class ChatResult:
 
 
 DeltaCallback = Callable[[str], None]
+RetryWait = Callable[[int, int, float], Awaitable[None]]
 
 
 class Provider:
@@ -105,6 +112,7 @@ class Provider:
         request: ChatRequest,
         on_delta: DeltaCallback,
         on_reasoning: DeltaCallback,
+        on_retry_wait: Optional[RetryWait] = None,
     ) -> ChatResult:
         raise NotImplementedError
 
@@ -122,12 +130,13 @@ class Provider:
         headers: Dict[str, str],
         payload: Dict[str, Any],
         timeout: float,
-        retries: int = 2,
+        retries: int = DEFAULT_RETRIES,
+        on_retry_wait: Optional[RetryWait] = None,
     ) -> Tuple[aiohttp.ClientSession, aiohttp.ClientResponse]:
         """发请求并处理瞬时错误，返回 (会话, 响应)。
 
         会话由调用方关闭：响应体还没读完就关会话会让流式解析拿到空内容。
-        429 与 5xx 视为瞬时，按 Retry-After 或指数退避重试有限次数；
+        429 与 5xx 视为瞬时，按 Retry-After 或有界指数退避最多重试 5 次；
         其余 4xx 一次就抛出——重试不会让它变好。
         """
         last_error: Optional[LLMError] = None
@@ -143,14 +152,20 @@ class Provider:
                 last_error = LLMError(f"模型请求超时（{timeout} 秒）", kind="network")
                 if attempt >= retries:
                     raise last_error
-                await asyncio.sleep(1.5 * (attempt + 1))
+                await self._wait_before_retry(
+                    attempt + 1, retries,
+                    retry_delay_seconds(attempt + 1), on_retry_wait,
+                )
                 continue
             except aiohttp.ClientError as e:
                 await session.close()
                 last_error = LLMError(f"模型网络请求失败: {e}", kind="network")
                 if attempt >= retries:
                     raise last_error
-                await asyncio.sleep(1.5 * (attempt + 1))
+                await self._wait_before_retry(
+                    attempt + 1, retries,
+                    retry_delay_seconds(attempt + 1), on_retry_wait,
+                )
                 continue
 
             if response.status == 200:
@@ -171,13 +186,29 @@ class Provider:
                 kind != "rate_limit" and response.status < 500
             ):
                 raise error
-            if attempt < retries:
-                await asyncio.sleep(delay)
-                continue
-            raise error
+            if attempt >= retries:
+                raise error
+            delay = retry_delay_seconds(attempt + 1, delay if kind == "rate_limit" else None)
+            await self._wait_before_retry(
+                attempt + 1, retries, delay, on_retry_wait
+            )
+            continue
         if last_error is not None:
             raise last_error
         raise LLMError("模型请求失败", kind="upstream")
+
+    @staticmethod
+    async def _wait_before_retry(
+        retry: int,
+        retries: int,
+        delay: float,
+        on_retry_wait: Optional[RetryWait],
+    ) -> None:
+        """在重试前等待；外部可借此展示包含倒计时的重试状态。"""
+        if on_retry_wait is not None:
+            await on_retry_wait(retry, retries, delay)
+        else:
+            await asyncio.sleep(delay)
 
     @staticmethod
     async def _read_json(response: aiohttp.ClientResponse) -> Dict[str, Any]:
@@ -319,29 +350,48 @@ CONTEXT_OVERFLOW_HINTS = (
 
 
 def classify_status(status: int, body: str, headers: Any = None):
-    """把 HTTP 状态与响应体归类，返回 (kind, 建议等待秒数)。"""
+    """把 HTTP 状态与响应体归类，返回 (kind, 服务端给出的有效 Retry-After)。"""
     lowered = (body or "").lower()
     if any(hint in lowered for hint in CONTEXT_OVERFLOW_HINTS):
-        return "context_overflow", 0
+        return "context_overflow", None
     if status == 401 or status == 403:
-        return "auth", 0
+        return "auth", None
     if status == 429:
         return "rate_limit", _retry_after(headers)
     if status >= 500:
-        return "upstream", 2.0
+        return "upstream", None
     if status == 400:
-        return "bad_request", 0
-    return "upstream", 0
+        return "bad_request", None
+    return "upstream", None
 
 
-def _retry_after(headers: Any) -> float:
+def _retry_after(headers: Any) -> Optional[float]:
     if headers is None:
-        return 2.0
+        return None
     value = headers.get("Retry-After") if hasattr(headers, "get") else None
     try:
-        return min(max(float(value), 0.5), 30.0)
+        seconds = float(value)
     except (TypeError, ValueError):
-        return 2.0
+        return None
+    if not math.isfinite(seconds) or seconds <= 0 or seconds > DEFAULT_MAX_RETRY_DELAY:
+        return None
+    return seconds
+
+
+def retry_delay_seconds(retry: int, retry_after: Optional[float] = None) -> float:
+    """第 retry 次重试前的等待时间：有界指数退避加轻微抖动。"""
+    if (
+        retry_after is not None
+        and math.isfinite(retry_after)
+        and 0 < retry_after <= DEFAULT_MAX_RETRY_DELAY
+    ):
+        return retry_after
+    exponential = min(
+        DEFAULT_INITIAL_RETRY_DELAY * (2 ** min(retry - 1, 1024)),
+        DEFAULT_MAX_RETRY_DELAY,
+    )
+    jitter = 1 - DEFAULT_RETRY_JITTER + 2 * DEFAULT_RETRY_JITTER * random.random()
+    return min(exponential * jitter, DEFAULT_MAX_RETRY_DELAY)
 
 
 def describe_status(status: int, body: str) -> str:

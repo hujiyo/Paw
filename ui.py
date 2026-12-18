@@ -7,6 +7,7 @@ UI系统 - Claude Code 风格重构版
 
 import asyncio
 import json
+import math
 import os
 import sys
 import re
@@ -272,6 +273,57 @@ class ThinkingIndicator:
                 await task
             except asyncio.CancelledError:
                 pass
+
+
+class RetryIndicator:
+    """模型请求重试时的单行倒计时与结束状态。"""
+
+    def __init__(self, ui: "UI", tick: float = 0.25):
+        self.ui = ui
+        self.tick = tick
+        self.attempt = 0
+        self.max_retries = 0
+        self._active = False
+
+    async def wait(self, attempt: int, max_retries: int, delay: float) -> None:
+        """在重试前显示倒计时并等待；此方法由模型层在每次重试前调用。"""
+        self.attempt = attempt
+        self.max_retries = max_retries
+        self._active = True
+        deadline = time.monotonic() + delay
+        remaining = max(1, math.ceil(delay))
+        self.ui.show_retry_wait(attempt, max_retries, remaining)
+        try:
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                await asyncio.sleep(min(self.tick, left))
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                next_remaining = max(1, math.ceil(left))
+                if next_remaining != remaining:
+                    remaining = next_remaining
+                    self.ui.show_retry_wait(attempt, max_retries, remaining)
+        except asyncio.CancelledError:
+            self.cancel()
+            raise
+        self.ui.show_retry_running(attempt, max_retries)
+
+    def finish(self) -> None:
+        """收起倒计时行；重复调用无副作用。"""
+        if not self._active:
+            return
+        self._active = False
+        self.ui.finish_retry(self.attempt, self.max_retries)
+
+    def cancel(self) -> None:
+        """标记等待被用户中断。"""
+        if not self._active:
+            return
+        self._active = False
+        self.ui.finish_retry(self.attempt, self.max_retries, cancelled=True)
 
 
 class UI:
@@ -796,6 +848,33 @@ class UI:
         duration = _format_thinking_duration(elapsed)
         sys.stdout.write(
             f"\033[2K\r{self.COLORS['dim_text']}✻ Thought for {duration}{Style.RESET_ALL}\n"
+        )
+        sys.stdout.flush()
+
+    def show_retry_wait(self, attempt: int, max_retries: int, remaining: int):
+        """在等待重试时显示次数与剩余秒数。"""
+        sys.stdout.write(
+            f"\033[2K\r{self.COLORS['warning']}↻ 正在重试模型请求（{attempt}/{max_retries}）"
+            f" · {remaining}s{Style.RESET_ALL}"
+        )
+        sys.stdout.flush()
+
+    def show_retry_running(self, attempt: int, max_retries: int):
+        """等待结束后，在重试请求进行期间继续显示状态。"""
+        sys.stdout.write(
+            f"\033[2K\r{self.COLORS['warning']}↻ 正在重试模型请求（{attempt}/{max_retries}）"
+            f"…{Style.RESET_ALL}"
+        )
+        sys.stdout.flush()
+
+    def finish_retry(self, attempt: int, max_retries: int, cancelled: bool = False):
+        """把重试行收起为结果行。"""
+        if cancelled:
+            text = "↻ 模型请求重试已取消"
+        else:
+            text = f"↻ 已重试模型请求（{attempt}/{max_retries}）"
+        sys.stdout.write(
+            f"\033[2K\r{self.COLORS['dim_text']}{text}{Style.RESET_ALL}\n"
         )
         sys.stdout.flush()
 

@@ -21,6 +21,7 @@ from core.providers.base import (
     ChatResult,
     LLMError,
     Provider,
+    RetryWait,
     Usage,
 )
 from core.tokens import DEFAULT_COUNTER, count_messages_raw
@@ -77,6 +78,7 @@ class LLMClient:
         tool_choice: Any = "auto",
         on_delta: Optional[Callable[[str], None]] = None,
         on_reasoning: Optional[Callable[[str], None]] = None,
+        on_retry_wait: Optional[RetryWait] = None,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         stream: Optional[bool] = None,
@@ -101,6 +103,7 @@ class LLMClient:
             request,
             on_delta or (lambda _text: None),
             on_reasoning or (lambda _text: None),
+            on_retry_wait=on_retry_wait,
         )
         self._record_usage(messages, request.tools, result.usage)
         return result

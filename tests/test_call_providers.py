@@ -23,6 +23,7 @@ from core.providers.base import (
     LLMError as ProviderLLMError,
     Usage,
     classify_status,
+    retry_delay_seconds,
 )
 from core.tokens import DEFAULT_COUNTER, TokenCounter, count_messages_raw
 
@@ -113,13 +114,14 @@ def _capture_post(provider_cls, response_factory):
     """替换 provider._post，记录发出的 URL、请求头和请求体。"""
     calls = []
 
-    async def fake_post(provider, url, headers, payload, timeout, retries=2):
+    async def fake_post(provider, url, headers, payload, timeout, retries=5, on_retry_wait=None):
         calls.append({
             "url": url,
             "headers": dict(headers),
             "payload": json.loads(json.dumps(payload, ensure_ascii=False)),
             "timeout": timeout,
             "retries": retries,
+            "on_retry_wait": on_retry_wait,
         })
         response = response_factory() if callable(response_factory) else response_factory
         return FakeSession(), response
@@ -682,7 +684,7 @@ class ProviderFacadeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[0]["timeout"], 60)
 
     async def test_tool_calls_normalized_from_provider_internal_shape(self):
-        async def fake_chat(provider, model, request, on_delta, on_reasoning):
+        async def fake_chat(provider, model, request, on_delta, on_reasoning, on_retry_wait=None):
             return ChatResult(
                 content=None,
                 tool_calls=[
@@ -724,7 +726,7 @@ class ProviderFacadeTests(unittest.IsolatedAsyncioTestCase):
         client = LLMClient(LLMConfig(api_url=OPENAI_URL, model="m", api_key=TEST_KEY))
 
         async def raise_error(error):
-            async def fake_post(provider, url, headers, payload, timeout, retries=2):
+            async def fake_post(provider, url, headers, payload, timeout, retries=5, on_retry_wait=None):
                 raise error
             return mock.patch.object(OpenAIProvider, "_post", new=fake_post)
 
@@ -821,9 +823,13 @@ class ProviderFacadeTests(unittest.IsolatedAsyncioTestCase):
         def make_session(*args, **kwargs):
             return ScriptedSession(next(response_iter))
 
-        with mock.patch.object(
-            provider_base.aiohttp, "ClientSession", side_effect=make_session
-        ), mock.patch.object(provider_base.asyncio, "sleep", new=mock.AsyncMock()) as sleep:
+        with (
+            mock.patch.object(
+                provider_base.aiohttp, "ClientSession", side_effect=make_session
+            ),
+            mock.patch.object(provider_base.asyncio, "sleep", new=mock.AsyncMock()) as sleep,
+            mock.patch.object(provider_base.random, "random", return_value=0.5),
+        ):
             session, response = await provider._post(
                 OPENAI_URL, {"Content-Type": "application/json"}, {"model": "m"}, timeout=3
             )
@@ -834,7 +840,7 @@ class ProviderFacadeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(created_sessions[0].closed)
         self.assertTrue(created_sessions[1].closed)
         self.assertFalse(created_sessions[2].closed)
-        self.assertEqual(sleep.await_args_list, [mock.call(2.0), mock.call(1.25)])
+        self.assertEqual(sleep.await_args_list, [mock.call(0.5), mock.call(1.25)])
         self.assertTrue(responses[0].released)
         self.assertTrue(responses[1].released)
 
@@ -856,11 +862,15 @@ class ProviderFacadeTests(unittest.IsolatedAsyncioTestCase):
         provider = OpenAIProvider(OPENAI_URL, TEST_KEY)
 
         auth_response = FakeResponse(status=401, body="invalid api key")
-        with mock.patch.object(
-            provider_base.aiohttp,
-            "ClientSession",
-            side_effect=lambda *a, **k: ScriptedSession(auth_response),
-        ), mock.patch.object(provider_base.asyncio, "sleep", new=mock.AsyncMock()) as sleep:
+        with (
+            mock.patch.object(
+                provider_base.aiohttp,
+                "ClientSession",
+                side_effect=lambda *a, **k: ScriptedSession(auth_response),
+            ),
+            mock.patch.object(provider_base.asyncio, "sleep", new=mock.AsyncMock()) as sleep,
+            mock.patch.object(provider_base.random, "random", return_value=0.5),
+        ):
             with self.assertRaises(ProviderLLMError) as ctx:
                 await provider._post(
                     OPENAI_URL, {"Content-Type": "application/json"}, {"model": "m"}, timeout=3
@@ -876,21 +886,40 @@ class ProviderFacadeTests(unittest.IsolatedAsyncioTestCase):
             FakeResponse(status=503, body="unavailable"),
             FakeResponse(status=503, body="unavailable"),
             FakeResponse(status=503, body="unavailable"),
+            FakeResponse(status=503, body="unavailable"),
+            FakeResponse(status=503, body="unavailable"),
+            FakeResponse(status=503, body="unavailable"),
         ]
         response_iter = iter(provider_responses)
-        with mock.patch.object(
-            provider_base.aiohttp,
-            "ClientSession",
-            side_effect=lambda *a, **k: ScriptedSession(next(response_iter)),
-        ), mock.patch.object(provider_base.asyncio, "sleep", new=mock.AsyncMock()) as sleep:
+        waiter = mock.AsyncMock()
+        with (
+            mock.patch.object(
+                provider_base.aiohttp,
+                "ClientSession",
+                side_effect=lambda *a, **k: ScriptedSession(next(response_iter)),
+            ),
+            mock.patch.object(provider_base.asyncio, "sleep", new=mock.AsyncMock()) as sleep,
+            mock.patch.object(provider_base.random, "random", return_value=0.5),
+        ):
             with self.assertRaises(ProviderLLMError) as ctx:
                 await provider._post(
-                    OPENAI_URL, {"Content-Type": "application/json"}, {"model": "m"}, timeout=3
+                    OPENAI_URL, {"Content-Type": "application/json"}, {"model": "m"},
+                    timeout=3, on_retry_wait=waiter,
                 )
         self.assertEqual(ctx.exception.kind, "upstream")
         self.assertEqual(ctx.exception.status, 503)
-        self.assertEqual(len(created_sessions), 3)
-        self.assertEqual(sleep.await_count, 2)
+        self.assertEqual(len(created_sessions), 6)
+        self.assertEqual(sleep.await_count, 0)
+        self.assertEqual(
+            waiter.await_args_list,
+            [
+                mock.call(1, 5, 0.5),
+                mock.call(2, 5, 1.0),
+                mock.call(3, 5, 2.0),
+                mock.call(4, 5, 4.0),
+                mock.call(5, 5, 8.0),
+            ],
+        )
 
     def test_error_classification(self):
         self.assertEqual(
@@ -903,11 +932,23 @@ class ProviderFacadeTests(unittest.IsolatedAsyncioTestCase):
         kind, delay = classify_status(429, "rate limited", {"Retry-After": "1.5"})
         self.assertEqual(kind, "rate_limit")
         self.assertAlmostEqual(delay, 1.5)
-        self.assertEqual(classify_status(429, "")[1], 2.0)
+        self.assertIsNone(classify_status(429, "")[1])
+        self.assertIsNone(classify_status(429, "", {"Retry-After": "60"})[1])
         self.assertEqual(classify_status(503, "")[0], "upstream")
+        self.assertIsNone(classify_status(503, "")[1])
         self.assertEqual(classify_status(400, "bad request")[0], "bad_request")
         self.assertEqual(classify_status(404, "missing")[0], "upstream")
         self.assertIs(ProviderLLMError, LLMError)
+
+    def test_retry_delay_is_increasing_and_capped(self):
+        with mock.patch.object(provider_base.random, "random", return_value=0.5):
+            self.assertEqual(
+                [retry_delay_seconds(retry) for retry in range(1, 8)],
+                [0.5, 1.0, 2.0, 4.0, 8.0, 10.0, 10.0],
+            )
+            self.assertEqual(retry_delay_seconds(2, 1.25), 1.25)
+            # 超过本地退避上限的 Retry-After 不采用
+            self.assertEqual(retry_delay_seconds(2, 60.0), 1.0)
 
     async def test_token_counter_and_usage_calibration(self):
         counter = TokenCounter()

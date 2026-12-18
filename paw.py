@@ -34,7 +34,7 @@ from tool_definitions import TOOLS_SCHEMA, register_all_tools, register_web_tool
 from web_tools import WebTools
 from tool_registry import ToolRegistry
 from prompts import SystemPrompts, UIPrompts, ToolPrompts
-from ui import UI, ThinkingIndicator, format_tool_display
+from ui import UI, ThinkingIndicator, RetryIndicator, format_tool_display
 from branch_executor import AutoContextManager
 from call import LLMClient, LLMConfig
 from compaction import CompactionError, summarize_conversation
@@ -652,12 +652,14 @@ class Paw:
         reasoning_printed = False
         content_started = False
         indicator = None if self.show_reasoning else ThinkingIndicator(self.ui)
+        retry_indicator = RetryIndicator(self.ui)
 
         def on_reasoning(text: str):
             """流式推理回调：即时展示，并保留展示过的内容供恢复。"""
             nonlocal reasoning_printed, reasoning_accumulated
             if not text:
                 return
+            retry_indicator.finish()
             reasoning_accumulated += text
             if indicator is not None:
                 indicator.start()
@@ -671,6 +673,7 @@ class Paw:
         def on_content(text: str):
             """流式内容回调"""
             nonlocal has_content, last_chunk, accumulated, content_started
+            retry_indicator.finish()
             if indicator is not None:
                 indicator.stop()
             if reasoning_printed and not content_started:
@@ -713,12 +716,14 @@ class Paw:
                     stream=True,
                     on_content=on_content,
                     on_reasoning=on_reasoning,
+                    on_retry_wait=retry_indicator.wait,
                 )
             except (KeyboardInterrupt, asyncio.CancelledError):
                 task = asyncio.current_task()
                 if task is not None and hasattr(task, "uncancel"):
                     while task.cancelling():
                         task.uncancel()
+                retry_indicator.cancel()
                 if indicator is not None:
                     await indicator.aclose()
                 if reasoning_printed and not content_started:
@@ -734,6 +739,7 @@ class Paw:
                     **reasoning_metadata(reasoning_accumulated),
                 }
         finally:
+            retry_indicator.finish()
             if indicator is not None:
                 await indicator.aclose()
         

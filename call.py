@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
 from core.llm import LLMClient as _CoreLLMClient
-from core.providers.base import ChatResult, LLMError, Usage
+from core.providers.base import ChatResult, LLMError, RetryWait, Usage
 
 __all__ = ["LLMConfig", "LLMResponse", "LLMClient", "LLMError", "Usage"]
 
@@ -118,6 +118,7 @@ class LLMClient:
         extra_params: Optional[Dict[str, Any]] = None,
         on_content: Optional[Callable[[str], None]] = None,
         on_reasoning: Optional[Callable[[str], None]] = None,
+        on_retry_wait: Optional[RetryWait] = None,
         extra_body: Optional[Dict[str, Any]] = None,
         effort: Optional[str] = None,
     ) -> LLMResponse:
@@ -135,6 +136,7 @@ class LLMClient:
             extra_params: 兼容参数，合并进请求 extra_body，优先级最高。
             on_content: 流式文本片段回调。
             on_reasoning: 流式推理内容片段回调。
+            on_retry_wait: 等待重试期间的回调，接收 (第几次重试, 最多重试次数, 等待秒数)。
             extra_body: 单次请求的额外顶层字段，覆盖配置里的同名字段。
             effort: 思考强度原始取值；由协议适配器放入对应字段，省略时不发送。
 
@@ -162,6 +164,7 @@ class LLMClient:
                 effort=effort,
                 on_delta=on_content,
                 on_reasoning=on_reasoning,
+                on_retry_wait=on_retry_wait,
             )
         except LLMError as exc:
             if exc.status:

@@ -20,6 +20,7 @@ from core.providers.base import (
     ChatResult,
     LLMError,
     Provider,
+    RetryWait,
     Usage,
     fetch_models,
 )
@@ -182,10 +183,14 @@ class AnthropicProvider(Provider):
         request: ChatRequest,
         on_delta: Callable[[str], None],
         on_reasoning: Callable[[str], None],
+        on_retry_wait: Optional[RetryWait] = None,
     ) -> ChatResult:
         payload = self.build_payload(model, request)
         timeout = request.timeout if request.timeout is not None else DEFAULT_TIMEOUT
-        session, response = await self._post(self.url, self._headers(), payload, timeout=timeout)
+        session, response = await self._post(
+            self.url, self._headers(), payload, timeout=timeout,
+            on_retry_wait=on_retry_wait,
+        )
         try:
             content_type = response.headers.get("Content-Type", "").lower()
             if request.stream and "text/event-stream" in content_type:

@@ -1172,6 +1172,19 @@ class CliHarnessE2ETests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
             self.assertIn("/ 128k tokens", out)
 
+    def test_retry_prompt_and_recovery(self):
+        turns = [
+            {"status": 500, "content": "temporary outage"},
+            {"content": "重试成功"},
+        ]
+        with FakeLLMServer(turns) as server:
+            proc, out, err = self.run_cli(server, "你好\n/exit\n")
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{out}\nSTDERR:\n{err}")
+            self.assertIn("正在重试模型请求（1/5） · 1s", out)
+            self.assertIn("已重试模型请求（1/5）", out)
+            self.assertIn("重试成功", out)
+            self.assertEqual(len(server.requests), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
