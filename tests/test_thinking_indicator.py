@@ -19,6 +19,10 @@ class _RecordingUI:
 
 
 class ThinkingIndicatorTests(unittest.IsolatedAsyncioTestCase):
+    def test_default_frames_and_interval(self):
+        self.assertEqual(THINKING_FRAMES, ("·", "✢", "✶", "✻", "✽"))
+        self.assertEqual(ThinkingIndicator(_RecordingUI()).interval, 0.15)
+
     async def test_spinner_cycles_and_finishes_once(self):
         ui = _RecordingUI()
         indicator = ThinkingIndicator(ui, interval=0.01)

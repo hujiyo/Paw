@@ -47,7 +47,7 @@ def _format_token_count(value: int) -> str:
     return str(value)
 
 
-THINKING_FRAMES = ("·", "✢", "✳", "✶", "✻", "✽")
+THINKING_FRAMES = ("·", "✢", "✶", "✻", "✽")
 
 
 def _format_thinking_duration(seconds: float) -> str:
@@ -233,7 +233,7 @@ def format_tool_display(tool_name: str, result: str, args: Optional[Dict[str, An
 class ThinkingIndicator:
     """单行收起的思考状态：流式时旋转星标，结束后显示耗时。"""
 
-    def __init__(self, ui: "UI", interval: float = 0.12):
+    def __init__(self, ui: "UI", interval: float = 0.15):
         self.ui = ui
         self.interval = interval
         self._task = None
