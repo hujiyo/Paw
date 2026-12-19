@@ -23,9 +23,10 @@ f"""# 运行环境与工具约定 (RUNTIME AND TOOL CONTRACT)
   • "." 或 "/" → 工作目录根
   • "file.txt" → 工作目录下的文件
   • "data/logs" → 工作目录的子目录
-- 终端关系: 每条命令在独立进程中执行，cd 不跨调用保留
+- 终端关系: 每条命令在独立进程中执行；普通管道命令的 cd 不跨调用保留，交互终端保留自身进程内的状态
   • 默认目录与活动会话: {terminal_info}
   • 需要其他目录时给 run_command 传 workdir；长命令返回 session_id 后，用 write_stdin 等待或输入
+  • 需要真实终端时给 run_command 传 tty=true，例如 REPL、调试器、交互式菜单；随后用 write_stdin 向同一会话输入字符，用空 chars 等待输出
 </workspace>
 <tools>
 ## 工具调用约定
@@ -41,6 +42,7 @@ f"""# 运行环境与工具约定 (RUNTIME AND TOOL CONTRACT)
 - 系统: Windows + PowerShell
 - 终端: 命令按需启动，每条命令独立进程；继续等待或输入用 write_stdin，停止用 interrupt_command
 - 命令默认在此工作目录运行，也可用 workdir 指定其他目录
+- 交互终端: 普通脚本和构建用 run_command 的默认管道；REPL、调试器、交互式菜单等需要真实终端的程序传 tty=true。程序在退出前的状态在后续调用中保留。write_stdin 的 chars 会原样写入，不自动追加回车或换行：用 "\\r" 提交一行，用 "\\u0003" 表示 Ctrl+C，方向键等按键用对应的终端转义序列。等待到期不会终止程序；空 chars 等待新输出。会话不能再用时用 interrupt_command 停止；新会话、切换工作目录或退出会关闭全部终端
 </tools>"""
 
     @staticmethod

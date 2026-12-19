@@ -247,12 +247,13 @@ modes:
 
 ## 终端会话
 
-每条 `run_command` 都在独立进程中执行，默认工作目录是当前工作区，也可以用 `workdir` 指定其他已存在目录。命令在 `yield_time_ms` 内结束就直接返回输出和退出码；仍在运行时返回 `session_id`，后续用 `write_stdin(session_id, chars="", yield_time_ms=...)` 等待新增输出，或用非空 `chars` 写入标准输入。`interrupt_command(session_id)` 用于停止指定命令。
+每条 `run_command` 都在独立进程中执行，默认工作目录是当前工作区，也可以用 `workdir` 指定其他已存在目录。命令在 `yield_time_ms` 内结束就直接返回输出和退出码；仍在运行时返回 `session_id`，后续用 `write_stdin(session_id, chars="", yield_time_ms=...)` 等待新增输出，或用非空 `chars` 写入标准输入。`run_command` 默认使用普通管道；需要真实终端的程序传 `tty=true`，例如 REPL、调试器、交互式提示和全屏 TUI。`interrupt_command(session_id)` 用于停止指定命令。
 
 输出按调用交付：终端不会生成常驻的“当前终端屏幕”语块，命令输出只作为对应工具结果进入上下文。每次结果只包含自上次读取以来新产生的输出，并有输出 token 预算与明确的截断提示；输出超过 `max_output_tokens`（默认 10000，最高 30000）时保留头尾并标注原文 token 数。命令的 `yield_time_ms` 只决定工具本次等待多久，不会终止命令；`write_stdin` 的空字符轮询默认等待 5 秒、最长 5 分钟，写入输入时默认等待 250 毫秒、最长 30 秒；`run_command` 默认等待 10 秒、最长 30 秒。
 
-切换工作目录、切换会话或退出程序时会关闭运行中的终端会话。`cd` 不跨调用保留；需要指定目录时使用 `workdir`。终端输出按 `terminal.encoding`（默认 `utf-8`）解码。
+`tty=true` 时命令运行在真实伪终端中，使用 `terminal.shell` 配置的 shell（默认 PowerShell，也支持 `cmd`），固定 40 行 × 120 列。`write_stdin` 的 `chars` 是终端收到的原始字符，不会自动追加回车或换行：`\r` 提交一行，`\u0003` 是 Ctrl+C，`\u001b[A` 等是方向键等转义序列，可以输入半行、编辑和发送控制字符。输出由终端模拟器还原成可读文本，屏幕上的原地修改会返回变化部分；纯文本结果没有鼠标接口。程序可以保持 REPL、调试器、交互式 shell 的变量、当前目录和运行状态，直到退出或会话被关闭。Windows 使用 `pywinpty`，其他平台使用 `ptyprocess`；屏幕还原使用 `pyte`。
 
+切换工作目录、切换会话或退出程序时会关闭运行中的终端会话。普通管道命令的 `cd` 不跨调用保留；需要指定目录时使用 `workdir`。终端输出按 `terminal.encoding`（默认 `utf-8`）解码。TTY 会话不随会话保存或恢复。
 ## 项目结构
 
 ```
@@ -277,6 +278,7 @@ tools/                  工具定义、注册、运行时与实现
   base.py               文件、终端、Skill、Todo 等工具
   web.py                Web 搜索与网页阅读
   terminal.py           终端会话管理、增量输出与中断
+  pty_terminal.py       伪终端会话、屏幕还原与进程清理
   definitions.py        工具 schema 与注册
   registry.py           工具注册表
   runtime.py            工具异步执行与超时

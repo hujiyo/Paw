@@ -27,6 +27,7 @@ class PromptLayerTests(unittest.TestCase):
             "edit_file",
             "run_command",
             "write_stdin",
+            "tty=true",
         ):
             self.assertIn(marker, runtime)
         for persona_marker in ("我是Paw", "猫娘", "ENTP", "AGI", "hujiyo", "老公"):

@@ -389,13 +389,15 @@ class BaseTools:
         workdir: str = None,
         yield_time_ms: int = None,
         max_output_tokens: int = None,
+        tty: bool = False,
     ) -> str:
-        """执行 shell 命令；仍在运行时返回 session_id 供 write_stdin 继续。"""
+        """执行 shell 命令；tty=True 时在伪终端中运行并支持后续交互。"""
         return self.terminal.run_command(
             command,
             workdir=workdir,
             yield_time_ms=yield_time_ms,
             max_output_tokens=max_output_tokens,
+            tty=tty,
         )
 
     def write_stdin(

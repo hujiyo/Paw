@@ -1,8 +1,9 @@
-"""终端工具运行时：命令会话、增量输出和中断。
+"""终端工具运行时：命令会话、增量输出和交互输入。
 
-每条 run_command 启动独立进程；仍在运行时返回 session_id，之后用
-write_stdin 等待新增输出或写入标准输入。输出按调用交付，不作为常驻的
-终端屏幕进入模型上下文。
+每条 run_command 启动独立进程。默认使用管道；tty=True 时在真实伪终端中
+运行同一命令，程序可以读取键盘输入、使用全屏界面和控制字符。命令仍在
+运行时返回 session_id，之后用 write_stdin 等待新增输出或写入原始字符。
+输出按调用交付，不作为常驻的屏幕语块进入模型上下文。
 """
 
 import codecs
@@ -18,6 +19,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from core.tokens import TokenCounter
 
+from .pty_terminal import DEFAULT_COLS, DEFAULT_ROWS, PtySession
+
 
 _ANSI_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 _TOKEN_COUNTER = TokenCounter()
@@ -29,6 +32,40 @@ _DEFAULT_POLL_YIELD_MS = 5_000
 _DEFAULT_WRITE_YIELD_MS = 250
 _MAX_YIELD_MS = 30_000
 _MAX_POLL_YIELD_MS = 300_000
+
+
+def find_powershell() -> str:
+    """返回本机可用的 PowerShell 可执行文件，优先 PowerShell 7。"""
+    candidates = [
+        shutil.which("pwsh"),
+        shutil.which("powershell"),
+        os.path.join(
+            os.environ.get("SystemRoot", "C:/Windows"),
+            "System32",
+            "WindowsPowerShell",
+            "v1.0",
+            "powershell.exe",
+        ),
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).exists():
+            return candidate
+    return "powershell.exe"
+
+
+def resolve_workdir(sandbox_dir: Path, workdir: Optional[str]) -> Path:
+    """解析命令工作目录：留空用工作区根，相对路径相对工作区。"""
+    if workdir is None or workdir == "":
+        path = sandbox_dir
+    else:
+        if not isinstance(workdir, str):
+            raise ValueError("workdir must be a string")
+        candidate = Path(workdir).expanduser()
+        path = candidate if candidate.is_absolute() else sandbox_dir / candidate
+    resolved = path.resolve()
+    if not resolved.is_dir():
+        raise ValueError(f"Working directory does not exist or is not a directory: {workdir}")
+    return resolved
 
 
 class _HeadTailBuffer:
@@ -57,8 +94,38 @@ class _HeadTailBuffer:
         return text
 
 
+def _terminate_process_tree(process: subprocess.Popen) -> None:
+    """终止管道会话的进程及其子进程树。"""
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+    else:
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGINT)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                process.terminate()
+            except OSError:
+                pass
+
+
 class _TerminalSession:
-    """单个正在运行或等待读取退出状态的命令进程。"""
+    """管道命令会话：持续收集标准输出，标准输入可写入后续字符。"""
 
     def __init__(self, session_id: int, process: subprocess.Popen, encoding: str):
         self.session_id = session_id
@@ -146,9 +213,20 @@ class _TerminalSession:
             (time.monotonic() - started) * 1000,
         )
 
+    def close(self) -> None:
+        """终止仍在运行的进程，释放读取线程和管道。可重复调用。"""
+        _terminate_process_tree(self.process)
+        self.reader.join(timeout=2)
+        for pipe in (self.process.stdin, self.process.stdout):
+            if pipe is not None and not pipe.closed:
+                try:
+                    pipe.close()
+                except (OSError, ValueError):
+                    pass
+
 
 class TerminalManager:
-    """管理多条独立终端会话；不维护导入模型上下文的常驻屏幕。"""
+    """管理多条独立终端会话；输出只按调用进入模型上下文。"""
 
     def __init__(
         self,
@@ -167,7 +245,7 @@ class TerminalManager:
         except LookupError as exc:
             raise ValueError(f"terminal.encoding 不被支持: {self.encoding}") from exc
         self._lock = threading.RLock()
-        self._sessions: Dict[int, _TerminalSession] = {}
+        self._sessions: Dict[int, Any] = {}
         self._next_id = 1
 
     @property
@@ -184,27 +262,17 @@ class TerminalManager:
             return bool(self._sessions)
 
     def _find_powershell(self) -> str:
-        candidates = [
-            shutil.which("pwsh"),
-            shutil.which("powershell"),
-            os.path.join(
-                os.environ.get("SystemRoot", "C:/Windows"),
-                "System32",
-                "WindowsPowerShell",
-                "v1.0",
-                "powershell.exe",
-            ),
-        ]
-        for candidate in candidates:
-            if candidate and Path(candidate).exists():
-                return candidate
-        return "powershell.exe"
+        return find_powershell()
 
-    def _build_shell_command(self, command: str) -> List[str]:
+    def _build_shell_command(self, command: str, tty: bool = False) -> List[str]:
         if os.name != "nt":
             shell = self.shell_config.get("shell") or os.environ.get("SHELL") or "/bin/sh"
             if os.path.basename(str(shell)).lower() in ("powershell", "pwsh", "powershell.exe", "pwsh.exe"):
-                return [str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
+                args = [str(shell), "-NoLogo", "-NoProfile"]
+                if not tty:
+                    args.append("-NonInteractive")
+                args.extend(["-Command", command])
+                return args
             return [str(shell), "-c", command]
 
         shell_type = str(self.shell_config.get("shell", "powershell")).lower()
@@ -213,46 +281,24 @@ class TerminalManager:
                 os.environ.get("SystemRoot", "C:/Windows"), "System32", "cmd.exe"
             )
             return [comspec, "/d", "/s", "/c", command]
-        return [
-            self._find_powershell(),
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            command,
-        ]
+        args = [self._find_powershell(), "-NoLogo", "-NoProfile"]
+        if not tty:
+            args.append("-NonInteractive")
+        args.extend(["-Command", command])
+        return args
 
     def _resolve_workdir(self, workdir: Optional[str]) -> Path:
-        if workdir is None or workdir == "":
-            path = self.sandbox_dir
-        else:
-            if not isinstance(workdir, str):
-                raise ValueError("workdir must be a string")
-            candidate = Path(workdir).expanduser()
-            path = candidate if candidate.is_absolute() else self.sandbox_dir / candidate
-        resolved = path.resolve()
-        if not resolved.is_dir():
-            raise ValueError(f"Working directory does not exist or is not a directory: {workdir}")
-        return resolved
+        return resolve_workdir(self.sandbox_dir, workdir)
 
     @staticmethod
     def _coerce_yield(
-        self, yield_time_ms: Any, default_ms: int, max_ms: int = _MAX_YIELD_MS
+        yield_time_ms: Any, default_ms: int, max_ms: int = _MAX_YIELD_MS
     ) -> int:
         if yield_time_ms is None:
             return default_ms
         if isinstance(yield_time_ms, bool) or not isinstance(yield_time_ms, (int, float)):
             raise ValueError("yield_time_ms must be a number")
         return max(0, min(int(yield_time_ms), max_ms))
-
-    @staticmethod
-    def _close_session_pipes(session: _TerminalSession) -> None:
-        for pipe in (session.process.stdin, session.process.stdout):
-            if pipe is not None and not pipe.closed:
-                try:
-                    pipe.close()
-                except (OSError, ValueError):
-                    pass
 
     @staticmethod
     def _coerce_budget(max_output_tokens: Any) -> int:
@@ -318,15 +364,24 @@ class TerminalManager:
             header.append(shown)
         return "\n".join(header)
 
+    def _reserve_session_id(self) -> int:
+        with self._lock:
+            session_id = self._next_id
+            self._next_id += 1
+            return session_id
+
     def run_command(
         self,
         command: str,
         workdir: Optional[str] = None,
         yield_time_ms: Optional[int] = None,
         max_output_tokens: Optional[int] = None,
+        tty: bool = False,
     ) -> str:
         if not isinstance(command, str) or not command.strip():
             return "Error: command must be a non-empty string"
+        if not isinstance(tty, bool):
+            return "Error: tty must be a boolean"
         try:
             cwd = self._resolve_workdir(workdir)
             yield_ms = self._coerce_yield(yield_time_ms, _DEFAULT_RUN_YIELD_MS)
@@ -334,34 +389,47 @@ class TerminalManager:
         except ValueError as exc:
             return f"Error: {exc}"
 
+        session_id = self._reserve_session_id()
         try:
-            args = self._build_shell_command(command)
-            kwargs: Dict[str, Any] = {
-                "cwd": str(cwd),
-                "stdin": subprocess.PIPE,
-                "stdout": subprocess.PIPE,
-                "stderr": subprocess.STDOUT,
-                "bufsize": 0,
-            }
-            if os.name == "nt":
-                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            args = self._build_shell_command(command, tty=tty)
+            if tty:
+                env = dict(os.environ)
+                if os.name != "nt":
+                    env.setdefault("TERM", "xterm-256color")
+                session = PtySession(
+                    session_id=session_id,
+                    argv=args,
+                    cwd=cwd,
+                    env=env,
+                    encoding=self.encoding,
+                    rows=DEFAULT_ROWS,
+                    cols=DEFAULT_COLS,
+                )
             else:
-                kwargs["start_new_session"] = True
-            process = subprocess.Popen(args, **kwargs)
+                kwargs: Dict[str, Any] = {
+                    "cwd": str(cwd),
+                    "stdin": subprocess.PIPE,
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.STDOUT,
+                    "bufsize": 0,
+                }
+                if os.name == "nt":
+                    kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                else:
+                    kwargs["start_new_session"] = True
+                process = subprocess.Popen(args, **kwargs)
+                session = _TerminalSession(session_id, process, self.encoding)
         except (OSError, ValueError) as exc:
             return f"Error: Failed to start command: {exc}"
 
         with self._lock:
-            session_id = self._next_id
-            self._next_id += 1
-            session = _TerminalSession(session_id, process, self.encoding)
             self._sessions[session_id] = session
 
         output, closed, exit_code, wall_ms = session.collect(yield_ms)
         if closed:
             with self._lock:
                 self._sessions.pop(session_id, None)
-            self._close_session_pipes(session)
+            session.close()
         return self._format_result(
             session_id, output, closed, exit_code, wall_ms, max_output_tokens
         )
@@ -406,38 +474,10 @@ class TerminalManager:
         if closed:
             with self._lock:
                 self._sessions.pop(session_id, None)
-            self._close_session_pipes(session)
+            session.close()
         return self._format_result(
             session_id, output, closed, exit_code, wall_ms, max_output_tokens
         )
-
-    def _terminate_tree(self, process: subprocess.Popen) -> None:
-        if process.poll() is not None:
-            return
-        if os.name == "nt":
-            try:
-                subprocess.run(
-                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=10,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
-            if process.poll() is None:
-                try:
-                    process.terminate()
-                except OSError:
-                    pass
-        else:
-            try:
-                os.killpg(os.getpgid(process.pid), signal.SIGINT)
-            except (ProcessLookupError, PermissionError, OSError):
-                try:
-                    process.terminate()
-                except OSError:
-                    pass
 
     def interrupt_command(self, session_id: int) -> str:
         if isinstance(session_id, bool) or not isinstance(session_id, int):
@@ -451,7 +491,10 @@ class TerminalManager:
                 f"Session {session_id} has already exited with code {session.exit_code}. "
                 "Call write_stdin with empty chars to collect its remaining output."
             )
-        self._terminate_tree(session.process)
+        if isinstance(session, PtySession):
+            session.terminate()
+        else:
+            _terminate_process_tree(session.process)
         return (
             f"Interrupt requested for session {session_id}. "
             f"Call write_stdin with session_id={session_id} and empty chars to collect remaining output."
@@ -462,7 +505,4 @@ class TerminalManager:
             sessions = list(self._sessions.values())
             self._sessions.clear()
         for session in sessions:
-            self._terminate_tree(session.process)
-        for session in sessions:
-            session.reader.join(timeout=2)
-            self._close_session_pipes(session)
+            session.close()

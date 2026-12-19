@@ -153,7 +153,7 @@ SCHEMA_RUN_COMMAND = {
     "type": "function",
     "function": {
         "name": "run_command",
-        "description": "Run a shell command and return its session ID plus initial output. Waits up to yield_time_ms; if the command is still running, reports the session ID so you can continue with write_stdin. Use workdir to choose the working directory. Expiry of the wait does not kill the command.",
+        "description": "Run a shell command and return its initial output; if it is still running, returns a session ID for write_stdin. Set tty=true for programs that need a real terminal or interactive input (REPLs, debuggers, prompts, full-screen UIs); the default false uses plain pipes. Use write_stdin to send input, including raw control characters such as \"\\u0003\" for Ctrl+C. Use workdir to choose the working directory. Expiry of the wait does not kill the command.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -172,6 +172,11 @@ SCHEMA_RUN_COMMAND = {
                 "max_output_tokens": {
                     "type": "integer",
                     "description": "Output token budget for this result. Defaults to 10000, capped at 30000."
+                },
+                "tty": {
+                    "type": "boolean",
+                    "description": "True runs the command in a pseudo-terminal so interactive programs and raw keyboard input work; false or omitted uses plain pipes.",
+                    "default": False
                 }
             },
             "required": ["command"]
@@ -183,7 +188,7 @@ SCHEMA_WRITE_STDIN = {
     "type": "function",
     "function": {
         "name": "write_stdin",
-        "description": "Continue a command started by run_command. Send chars to its stdin, or pass empty chars to wait for more output without sending input. Returns only output produced since the previous call, plus the exit code or running session ID. Polling does not restart the command.",
+        "description": "Continue a command started by run_command, whether it uses a pipe or a TTY. Send raw characters to stdin, or leave chars empty to wait for more output without sending input. In a TTY, chars are terminal keystrokes: \"\\r\" submits a line such as \"print(1)\\r\", ANSI escape sequences are arrow and function keys, and control characters such as \"\\u0003\" (Ctrl+C) and \"\\u001b\" (Escape) are sent as-is. Nothing is appended automatically. Returns only newly produced output, plus the exit code or running session ID; a still-running process remains alive when the wait expires. Polling does not restart the command.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -193,7 +198,7 @@ SCHEMA_WRITE_STDIN = {
                 },
                 "chars": {
                     "type": "string",
-                    "description": "Text to send to stdin. Leave empty or omit to poll for output without sending input.",
+                    "description": "Raw characters to send to stdin unchanged. In a TTY use \\r to submit input and control characters or escape sequences for keys; no newline is added. Leave empty or omit to poll for output without sending input.",
                     "default": ""
                 },
                 "yield_time_ms": {
