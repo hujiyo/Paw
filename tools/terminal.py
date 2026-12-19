@@ -28,6 +28,7 @@ _DEFAULT_RUN_YIELD_MS = 10_000
 _DEFAULT_POLL_YIELD_MS = 5_000
 _DEFAULT_WRITE_YIELD_MS = 250
 _MAX_YIELD_MS = 30_000
+_MAX_POLL_YIELD_MS = 300_000
 
 
 class _HeadTailBuffer:
@@ -235,12 +236,14 @@ class TerminalManager:
         return resolved
 
     @staticmethod
-    def _coerce_yield(yield_time_ms: Any, default_ms: int) -> int:
+    def _coerce_yield(
+        self, yield_time_ms: Any, default_ms: int, max_ms: int = _MAX_YIELD_MS
+    ) -> int:
         if yield_time_ms is None:
             return default_ms
         if isinstance(yield_time_ms, bool) or not isinstance(yield_time_ms, (int, float)):
             raise ValueError("yield_time_ms must be a number")
-        return max(0, min(int(yield_time_ms), _MAX_YIELD_MS))
+        return max(0, min(int(yield_time_ms), max_ms))
 
     @staticmethod
     def _close_session_pipes(session: _TerminalSession) -> None:
@@ -376,9 +379,14 @@ class TerminalManager:
             chars = ""
         if not isinstance(chars, str):
             return "Error: chars must be a string"
-        default_yield = _DEFAULT_POLL_YIELD_MS if chars == "" else _DEFAULT_WRITE_YIELD_MS
+        if chars == "":
+            default_yield = _DEFAULT_POLL_YIELD_MS
+            max_yield = _MAX_POLL_YIELD_MS
+        else:
+            default_yield = _DEFAULT_WRITE_YIELD_MS
+            max_yield = _MAX_YIELD_MS
         try:
-            yield_ms = self._coerce_yield(yield_time_ms, default_yield)
+            yield_ms = self._coerce_yield(yield_time_ms, default_yield, max_yield)
             self._coerce_budget(max_output_tokens)
         except ValueError as exc:
             return f"Error: {exc}"

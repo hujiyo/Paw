@@ -5,8 +5,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from tools.base import BaseTools
+from tools.terminal import _TerminalSession
 
 
 def shell_command(script_path: Path) -> str:
@@ -148,6 +150,42 @@ class TerminalSessionTests(unittest.TestCase):
         self.assertIn("[... output omitted ...]", result)
         self.assertIn("0000", result)
         self.assertIn("0399", result)
+
+    def test_empty_poll_can_wait_up_to_five_minutes(self):
+        script = self.write_script(
+            "wait_probe.py",
+            "import time\nprint('started', flush=True)\ntime.sleep(30)\n",
+        )
+        waits = []
+
+        def fake_collect(session, yield_time_ms):
+            waits.append(yield_time_ms)
+            return "", False, None, 100.0
+
+        with patch.object(_TerminalSession, "collect", fake_collect):
+            started = self.tools.run_command(shell_command(script), yield_time_ms=600_000)
+            session_id = self.session_id(started)
+            self.tools.write_stdin(session_id, yield_time_ms=600_000)
+            self.tools.write_stdin(session_id, chars="x", yield_time_ms=600_000)
+
+        self.assertEqual(waits, [30_000, 300_000, 30_000])
+
+    def test_runtime_timeout_budget_follows_wait_cap(self):
+        from paw import Paw
+
+        paw = Paw.__new__(Paw)
+        paw.tool_timeout = 30.0
+        self.assertEqual(paw._tool_timeout_for("run_command", {"yield_time_ms": 600_000}), 35.0)
+        self.assertEqual(
+            paw._tool_timeout_for("write_stdin", {"yield_time_ms": 600_000}), 305.0
+        )
+        self.assertEqual(
+            paw._tool_timeout_for(
+                "write_stdin", {"chars": "x", "yield_time_ms": 600_000}
+            ),
+            35.0,
+        )
+        self.assertEqual(paw._tool_timeout_for("write_stdin", {}), 30.0)
 
     def test_invalid_session_and_arguments_return_errors(self):
         self.assertTrue(

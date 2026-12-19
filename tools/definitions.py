@@ -198,7 +198,7 @@ SCHEMA_WRITE_STDIN = {
                 },
                 "yield_time_ms": {
                     "type": "integer",
-                    "description": "Milliseconds to wait for output. Defaults to 5000 for an empty poll and 250 when writing input; capped at 30000."
+                    "description": "Milliseconds to wait for output. Defaults to 5000 for an empty poll (capped at 300000) and 250 when writing input (capped at 30000)."
                 },
                 "max_output_tokens": {
                     "type": "integer",

@@ -908,10 +908,15 @@ class Paw:
     def _tool_timeout_for(self, tool_name: str, args: Dict[str, Any]) -> float:
         """为终端轮询工具预留等待预算，避免工具运行时在正常返回前先超时。"""
         timeout = self.tool_timeout
-        if tool_name in ("run_command", "write_stdin"):
-            yield_ms = args.get("yield_time_ms")
-            if isinstance(yield_ms, (int, float)) and not isinstance(yield_ms, bool):
-                timeout = max(timeout, min(max(yield_ms, 0), 30_000) / 1000 + 5)
+        if tool_name == "run_command":
+            max_yield_ms = 30_000
+        elif tool_name == "write_stdin":
+            max_yield_ms = 30_000 if args.get("chars") else 300_000
+        else:
+            return timeout
+        yield_ms = args.get("yield_time_ms")
+        if isinstance(yield_ms, (int, float)) and not isinstance(yield_ms, bool):
+            timeout = max(timeout, min(max(yield_ms, 0), max_yield_ms) / 1000 + 5)
         return timeout
 
     async def _execute_tool(self, tool_call: Dict) -> Dict[str, Any]:
