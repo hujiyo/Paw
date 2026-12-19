@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import os
 import tempfile
 import unittest
 import re
@@ -132,6 +133,11 @@ class FileToolTests(unittest.TestCase):
         (self.root / "src" / "sub" / "b.py").write_text("", encoding="utf-8")
         (self.root / "src" / "sub" / "c.ts").write_text("", encoding="utf-8")
         (self.root / "README.md").write_text("", encoding="utf-8")
+        os.utime(self.root / "src" / "a.py", (500, 500))
+        os.utime(self.root / "src" / "sub" / "b.py", (100, 100))
+        os.utime(self.root / "src" / "sub" / "c.ts", (200, 200))
+        os.utime(self.root / "src", (250, 250))
+        os.utime(self.root / "README.md", (300, 300))
 
         python_files = self.tools.glob("**/*.py")
         self.assertEqual(python_files.splitlines(), ["src/a.py", "src/sub/b.py"])
@@ -145,12 +151,38 @@ class FileToolTests(unittest.TestCase):
         many = self.root / "many"
         many.mkdir()
         for index in range(105):
-            (many / f"{index:03}.txt").write_text("", encoding="utf-8")
+            target = many / f"{index:03}.txt"
+            target.write_text("", encoding="utf-8")
+            os.utime(target, (1_600_000_000 + index, 1_600_000_000 + index))
         capped = self.tools.glob("*.txt", path="many")
         self.assertEqual(len(capped.splitlines()), 101)
-        self.assertIn("many/000.txt", capped.splitlines())
+        self.assertIn("many/104.txt", capped.splitlines())
+        self.assertIn("many/005.txt", capped.splitlines())
+        self.assertNotIn("many/004.txt", capped.splitlines())
         self.assertIn("Results truncated", capped)
-        self.assertIn("showing first 100", capped)
+        self.assertIn("showing the 100 most recently modified matches", capped)
+
+    def test_glob_sorts_by_modification_time_with_path_tiebreak(self):
+        (self.root / "docs").mkdir()
+        for name, mtime in (
+            ("old.py", 1_600_000_000),
+            ("tie-b.py", 1_600_000_100),
+            ("tie-a.py", 1_600_000_100),
+            ("new.py", 1_600_000_200),
+        ):
+            target = self.root / name
+            target.write_text("", encoding="utf-8")
+            os.utime(target, (mtime, mtime))
+        os.utime(self.root / "docs", (1_600_000_150, 1_600_000_150))
+
+        self.assertEqual(
+            self.tools.glob("**/*.py").splitlines(),
+            ["new.py", "tie-a.py", "tie-b.py", "old.py"],
+        )
+        self.assertEqual(
+            self.tools.glob("*").splitlines(),
+            ["new.py", "docs/", "tie-a.py", "tie-b.py", "old.py"],
+        )
 
     def test_grep_groups_matches_and_respects_ripgrep_ignores(self):
         (self.root / ".git").mkdir()

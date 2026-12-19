@@ -105,7 +105,7 @@ SCHEMA_GLOB = {
     "type": "function",
     "function": {
         "name": "glob",
-        "description": "Find files and directories by glob pattern. Paths are relative to the workspace.",
+        "description": "Find files and directories by glob pattern. Paths are relative to the workspace. Returns up to 100 matches, newest modification time first.",
         "parameters": {
             "type": "object",
             "properties": {

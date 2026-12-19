@@ -363,21 +363,23 @@ class BaseTools:
                 display = full.relative_to(self.sandbox_dir).as_posix()
                 if full.is_dir():
                     display += "/"
-                matches.append(display)
+                matches.append((display, full.stat().st_mtime_ns))
         except OSError as exc:
             return f"Error: {exc}"
 
-        matches = sorted(set(matches))
-        if not matches:
+        # Newest first; equal mtimes fall back to path order so output is stable.
+        unique = {display: mtime for display, mtime in matches}
+        ordered = sorted(unique.items(), key=lambda item: (-item[1], item[0]))
+        if not ordered:
             return f"No matches found for pattern '{pattern}' under {self._display_path(base)}"
-        truncated = len(matches) > _GLOB_MAX_RESULTS
+        truncated = len(ordered) > _GLOB_MAX_RESULTS
         if truncated:
-            matches = matches[:_GLOB_MAX_RESULTS]
-        result = "\n".join(matches)
+            ordered = ordered[:_GLOB_MAX_RESULTS]
+        result = "\n".join(display for display, _ in ordered)
         if truncated:
             result += (
-                f"\n[Results truncated: showing first {_GLOB_MAX_RESULTS} matches. "
-                "Narrow the pattern or path.]"
+                f"\n[Results truncated: showing the {_GLOB_MAX_RESULTS} most recently "
+                "modified matches. Narrow the pattern or path.]"
             )
         return result
 
